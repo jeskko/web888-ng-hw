@@ -15,7 +15,10 @@
 #   2. static network from web888.txt; the log is rewritten only because
 #      it changed
 #   3. slot A without a kernel: U-Boot uses up its tries, slot B boots
-#      (from os v0.14.0: chronyd running, no timesyncd, its socket; after
+#      (from os v0.17.0: web888.txt with two SSH keys, a line that is no
+#      key and no admin password, none in /config either: both keys log
+#      in, the unit makes up a password that logs in;
+#      from os v0.14.0: chronyd running, no timesyncd, its socket; after
 #      v0.14.0: the Clock tab's NTP for the LAN opens and closes UDP 123)
 #   4. safe mode (images from web888-ng-os v0.9.3): asked for in
 #      web888.txt, then by the boot loader with no tries left in either
@@ -38,7 +41,7 @@
 # and the next boot (2.) starts with it.
 set -euo pipefail
 EMU=$(cd "$(dirname "$0")/.." && pwd)
-[ $# -ge 1 ] || { sed -n '4,25p' "$0" >&2; exit 2; }
+[ $# -ge 1 ] || { sed -n '4,28p' "$0" >&2; exit 2; }
 IMAGE=$1
 W=${2:-$EMU/build/sd-image-test}
 SSH_PORT=22322 WEB_PORT=28173
@@ -225,6 +228,15 @@ wait_ssh || bad "no SSH on the static address"
 check "static address" on 'grep -q "^Address=10.0.2.15/24" /run/systemd/network/10-web888.network'
 check "no DHCP" on '! grep -q "^DHCP" /run/systemd/network/10-web888.network'
 check "admin password unchanged" on 'journalctl -b -u web888-setup | grep -q "admin password: as before"'
+# from os v0.17.0 (web888-ng-os PRs #6, #7): several ssh_key lines, and a
+# made-up admin password that works with the image's BusyBox (od had no
+# -A, -t, -N: the password came out empty). For 3.: no admin password.
+if on 'grep -q random_hex /usr/sbin/web888-setup'; then
+	newsetup=1
+	on 'systemctl stop web888d; sed -i "/^[[:space:]]*admin_hash[[:space:]]*=/d" /config/web888d.toml; sync'
+else
+	newsetup=0
+fi
 power_off
 fat web888-setup.log > "$W/setup2.log"
 check "log says static" grep -q 'network: static 10.0.2.15/24' "$W/setup2.log"
@@ -234,15 +246,39 @@ slot_debugfs 2 <<EOF
 rm /boot/uImage
 rm /boot/zImage
 EOF
+if [ $newsetup = 1 ]; then
+	# two keys, a line that is no key, an empty one; no admin password
+	rm -f "$W/key2" "$W/key2.pub"
+	ssh-keygen -q -t ed25519 -N '' -C sd-image-test-2 -f "$W/key2"
+	txt "hostname = emu888" "ssh_key = $(cat "$W/key.pub")" "ssh_key = not-a-key" \
+		"ssh_key = $(cat "$W/key2.pub")" "ssh_key ="
+fi
 boot '(login:|no slot has tries left)' 1500 || bad "no login prompt"
 log=$("$VM" log)
 check "slot A failed until out of tries" grep -q 'web888: slot A did not boot' <<< "$log"
 check "slot B chosen" grep -q 'web888: slot B' <<< "$log"
 wait_ssh || bad "no SSH on slot B"
 check "root slot B" on 'grep -q rauc.slot=B /proc/cmdline'
+if [ $newsetup = 1 ]; then
+	SSH2=("${SSH[@]}")
+	SSH2[5]=$W/key2
+	check "SSH with the second key" "${SSH2[@]}" true
+	check "two keys in authorized_keys" on 'test "$(grep -c . /run/web888/ssh/authorized_keys)" = 2'
+	check "admin hash made" on 'grep -q admin_hash /config/web888d.toml'
+	pw=$(on 'tr -d "\r" < /boot/web888-password.txt | sed -n "s/^    \([0-9a-f]*\)$/\1/p"')
+	check "made-up password: 16 hex digits" grep -Eqx '[0-9a-f]{16}' <<< "$pw"
+	check "made-up password logs in" curl -skf --max-time 20 -o /dev/null -H 'Content-Type: application/json' \
+		-d "{\"password\":\"$pw\",\"admin\":true}" "https://127.0.0.1:$WEB_PORT/api/login"
+fi
 # safe mode came with web888-ng-os v0.9.3
 if on 'test -x /usr/sbin/web888-safe'; then safe_mode=1; else safe_mode=0; fi
 power_off
+if [ $newsetup = 1 ]; then
+	fat web888-setup.log > "$W/setup3.log"
+	check "log: two keys" grep -q 'SSH: on for root with 2 keys from web888.txt' "$W/setup3.log"
+	check "log: the line that is no key" grep -q 'PROBLEM: ssh_key (2.): not a public key line' "$W/setup3.log"
+	check "log: password made by the unit" grep -q 'admin password: made by the unit' "$W/setup3.log"
+fi
 
 if [ $safe_mode = 1 ]; then
 	echo "== 4. safe mode"
