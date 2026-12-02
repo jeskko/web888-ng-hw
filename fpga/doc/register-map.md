@@ -96,6 +96,35 @@ rising edges) and removes it. Reads with STS 0x0A == 0 return 0. Rising edge
 of CFG control bit7 clears the FIFO; the first PPS edge after that only
 starts the count.
 
+## PPS stamp (STS 0x5C..0x74, both builds)
+
+At each PPS edge (with CFG control bit 7 set) the core latches where the
+sample counter and the streams were (`rtl/pps_stamp.v`), for sample
+timestamps: with the UTC second the GPS receiver names for the edge, each
+frame then has a UTC time to one ADC clock plus the stream's fixed
+pipeline delay.
+
+| off | width | field |
+|---|---|---|
+| 0x5C | u32 | stamp sequence: edges since control bit 7 rose (0: none yet) |
+| 0x60 | u64 | the sample counter (0x28) at the edge |
+| 0x68 | u32 | stream 0's frame counter at the edge: RX frames written (0x30; the bins tuner's in the channelizer build) |
+| 0x6C | u32 | ADC clocks since that counter last moved (0 on the clock it moved) |
+| 0x70 | u32 | stream 1's frame counter: bin frames written (0x48; 0 in the RX build) |
+| 0x74 | u32 | ADC clocks since that counter last moved (0 in the RX build) |
+
+The edge is at frame `frames + phase / D` of a stream that admits a frame
+every D clocks (RX: 256 · R2; bins: 2048; the tuner: 10240 for HF, 8192
+for VHF), counted as the frame counters count (at admission into the
+ring writer's FIFO). The words change once a second. Read 0x5C, the rest,
+then 0x5C again, and retry if it moved. The edge is the pin synchronised
+over 2 clocks, the same for every edge. Like the PPS FIFO, the stamp
+clears when control bit 7 falls, and with the datapath reset (PLL unlock).
+In `sim/tb_core.v` and `sim/tb_core_pfb.v` the sample counter and each
+stream's position move by exactly the PPS period between edges.
+
+In the RX build STS 0x40..0x58 (the channelizer's) read 0.
+
 ## Data formats
 
 RX ring: per output sample, NRX little-endian 64-bit words `{Q[31:0], I[31:0]}`

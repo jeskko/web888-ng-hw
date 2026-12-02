@@ -235,6 +235,32 @@ module tb_core_pfb;
   endfunction
 
   integer hdr, nb, gen2_at;
+  // the PPS stamp at three edges: seq, sample, the tuner's and the bins'
+  // positions in clocks (12 kS/s and 60 kS/s frames; VHF at 98.304 MHz:
+  // 12 and 48 kS/s)
+  localparam integer TUNE_D = VHF ? 8192 : 10240;
+  localparam integer BINS_D = 2048;
+  reg [31:0] st_seq [0:2];
+  reg [31:0] st_smp [0:2];
+  reg [31:0] st_tpos [0:2];
+  reg [31:0] st_bpos [0:2];
+  reg [31:0] st_q;
+  task stamp_read(input integer i);
+    reg [31:0] q, sl, tf, tp, bf, bp, q2;
+    begin
+      r32(STS + 32'h5c, q);
+      r32(STS + 32'h60, sl);
+      r32(STS + 32'h68, tf); r32(STS + 32'h6c, tp);
+      r32(STS + 32'h70, bf); r32(STS + 32'h74, bp);
+      r32(STS + 32'h5c, q2);
+      check("stamp read whole", q2, q);
+      check("tuner phase within a frame", tp < TUNE_D, 1);
+      check("bins phase within a frame", bp < BINS_D, 1);
+      st_seq[i] = q; st_smp[i] = sl;
+      st_tpos[i] = tf * TUNE_D + tp; st_bpos[i] = bf * BINS_D + bp;
+      $display("     stamp %0d: seq %0d sample %0d tuner %0d+%0d bins %0d+%0d", i, q, sl, tf, tp, bf, bp);
+    end
+  endtask
   real p100, p2;
   initial begin
     repeat (20) @(posedge adc_clk);
@@ -261,7 +287,7 @@ module tb_core_pfb;
     tune(1, FS * 5.0 / 122.88, 1);
     w32(32'h8c, TN_BASE);
     w16(32'h90, 16'd255);
-    w16(32'h00, 16'h0001);
+    w16(32'h00, 16'h0081);              // RX (the tuner) and PPS_START
 
     // the chain's latency (its history: 23 blocks of 2048 samples) and a
     // few frames
@@ -345,6 +371,22 @@ module tb_core_pfb;
     check("bins interrupts", irq_bins > 0, 1);
     check("power interrupts", irq_power > 0, 1);
     r32(STS + 32'h20, d); check("RX (the tuner) running, no WF", d[12:10], 3'b001);
+
+    // PPS stamp: at three edges in a row, the sample counter, the tuner's
+    // and the bins' ring positions (frames * clocks a frame + phase) each
+    // move by exactly one PPS period
+    for (f = 0; f < 3; f = f + 1) begin
+      r32(STS + 32'h5c, d);
+      st_q = d;
+      while (d == st_q) begin repeat (500) @(posedge clk_out); r32(STS + 32'h5c, d); end
+      stamp_read(f);
+    end
+    for (f = 1; f < 3; f = f + 1) begin
+      check("stamp seq", st_seq[f] - st_seq[f-1], 1);
+      check("stamp samples", st_smp[f] - st_smp[f-1], PPS_PERIOD);
+      check("stamp tuner position", st_tpos[f] - st_tpos[f-1], PPS_PERIOD);
+      check("stamp bins position", st_bpos[f] - st_bpos[f-1], PPS_PERIOD);
+    end
 
     if (errors == 0) $display("tb_core_pfb: PASSED");
     else             $display("tb_core_pfb: FAILED (%0d errors)", errors);

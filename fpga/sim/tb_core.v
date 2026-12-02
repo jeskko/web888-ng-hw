@@ -185,6 +185,23 @@ module tb_core;
 
   // ---------------------------------------------------------------- test
   integer errors = 0;
+  // the PPS stamp at three edges: seq, sample, RX position in clocks, phase
+  reg [31:0] st_seq [0:2];
+  reg [31:0] st_smp [0:2];
+  reg [31:0] st_pos [0:2];
+  reg [31:0] st_ph  [0:2];
+  task stamp_read(input integer i);
+    reg [31:0] q, sl, sh, f, p, q2;
+    begin
+      r32(STS + 32'h5c, q);
+      r32(STS + 32'h60, sl); r32(STS + 32'h64, sh);
+      r32(STS + 32'h68, f);  r32(STS + 32'h6c, p);
+      r32(STS + 32'h5c, q2);
+      if (q != q2) begin $display("FAIL stamp torn"); errors = errors + 1; end
+      st_seq[i] = q; st_smp[i] = sl; st_pos[i] = f * 1280 + p; st_ph[i] = p;
+      $display("stamp %0d: seq %0d sample %0d (hi %0d) frames %0d phase %0d", i, q, sl, sh, f, p);
+    end
+  endtask
   reg [31:0] d, d2, d0;
   integer k;
 
@@ -272,6 +289,28 @@ module tb_core;
     if (d[31:16] == 0) begin $display("FAIL pps fifo empty"); errors = errors + 1; end
     r32(PPSF, d);   check("pps period", d, PPS_PERIOD);
     r32(STS + 32'h14, d); check("pps last", d, PPS_PERIOD);
+
+    // PPS stamp: at three edges in a row, the sample counter and the RX
+    // ring's position (frames * 1280 clocks + phase) each move by exactly
+    // one PPS period; the bins words read 0 in this build
+    for (k = 0; k < 3; k = k + 1) begin
+      r32(STS + 32'h5c, d0);
+      d = d0;
+      while (d == d0) begin repeat (200) @(posedge clk_out); r32(STS + 32'h5c, d); end
+      stamp_read(k);
+    end
+    check("stamp seq", st_seq[2] - st_seq[1], 32'd1);
+    check("stamp seq'", st_seq[1] - st_seq[0], 32'd1);
+    check("stamp samples", st_smp[2] - st_smp[1], PPS_PERIOD);
+    check("stamp samples'", st_smp[1] - st_smp[0], PPS_PERIOD);
+    check("stamp rx position", st_pos[2] - st_pos[1], PPS_PERIOD);
+    check("stamp rx position'", st_pos[1] - st_pos[0], PPS_PERIOD);
+    if (st_ph[0] >= 1280 || st_ph[1] >= 1280 || st_ph[2] >= 1280) begin
+      $display("FAIL stamp phase beyond a frame: %0d %0d %0d", st_ph[0], st_ph[1], st_ph[2]);
+      errors = errors + 1;
+    end
+    r32(STS + 32'h70, d);  check("stamp bins frames (none)", d, 0);
+    r32(STS + 32'h40, d);  check("pfb words (none)", d, 0);
 
     // AXI protocol errors seen by the memory models
     errors = errors + rx_mem.errors + wf0_mem.errors + wf1_mem.errors;

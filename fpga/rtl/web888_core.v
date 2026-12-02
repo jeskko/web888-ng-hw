@@ -284,7 +284,9 @@ module web888_core #(
 
   // ---------------------------------------------------------------- registers
   localparam integer CFG_WORDS = PFB ? 45 : 40;
-  localparam integer STS_WORDS = PFB ? 23 : 16;
+  // both builds: the PPS stamp at 0x5c..0x74 (the RX build's 0x40..0x58
+  // read 0)
+  localparam integer STS_WORDS = 30;
   wire [CFG_WORDS*32-1:0] cfg;
   wire [STS_WORDS*32-1:0] sts;
 
@@ -775,6 +777,18 @@ module web888_core #(
     end
   end
 
+  // ---------------------------------------------------------------- PPS stamp
+  // the streams' positions at each PPS edge, for sample timestamps (its
+  // stream 1 words go unused in the RX build, and synthesis drops them)
+  wire [31:0]  stamp_seq;
+  wire [63:0]  stamp_sample;
+  wire [63:0]  stamp_frames, stamp_phase;
+  pps_stamp #(.NS(2)) stamp (
+    .clk(clk), .rst(rst_dp), .en(pps_en), .edge_pulse(pps_edge),
+    .sample(sample_count), .frames({pfb_bins_frames, rx_frames}),
+    .seq(stamp_seq), .sample_at(stamp_sample),
+    .frames_at(stamp_frames), .phase_at(stamp_phase));
+
   // ---------------------------------------------------------------- status
   // [3:0] RX channels, [7:4] 1 = channelizer, [11:8] WF channels; the
   // channelizer build's RX channels are the tuner's users, their high bits
@@ -816,7 +830,18 @@ module web888_core #(
   // the zoom engine: [31:28] 1 = present, 25 a bad job, 24 queue overflow,
   // [20:16] queue free, [15:0] jobs done
   assign sts[22*32 +: 32] = {4'd1, 2'd0, zoom_bad, zoom_ovf, 3'd0, zoom_free, zoom_done};  // 0x58
+  end else begin : rx_sts
+  assign sts[16*32 +: 7*32] = 0;                                    // 0x40..0x58
   end endgenerate
+  // the PPS stamp (pps_stamp.v): stream 0 the RX ring (the tuner's in the
+  // channelizer build), stream 1 the bins ring (0 in the RX build)
+  assign sts[23*32 +: 32] = stamp_seq;                              // 0x5c
+  assign sts[24*32 +: 32] = stamp_sample[31:0];                     // 0x60
+  assign sts[25*32 +: 32] = stamp_sample[63:32];                    // 0x64
+  assign sts[26*32 +: 32] = stamp_frames[31:0];                     // 0x68
+  assign sts[27*32 +: 32] = stamp_phase[31:0];                      // 0x6c
+  assign sts[28*32 +: 32] = PFB ? stamp_frames[63:32] : 32'd0;      // 0x70
+  assign sts[29*32 +: 32] = PFB ? stamp_phase[63:32] : 32'd0;       // 0x74
 
   // ---------------------------------------------------------------- outputs
   reg [8:0] gpio_r;
