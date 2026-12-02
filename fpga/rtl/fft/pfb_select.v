@@ -42,6 +42,9 @@ module pfb_select #(
   input  wire [3:0]          gen_req,
   output reg  [3:0]          gen = 4'd0,
   output reg                 truncated = 1'b0,
+  // the next frame's header number: frames started since configuration,
+  // enabled or not (the PPS stamp's bins position)
+  output wire [31:0]         frame_count,
 
   output reg  [63:0]         s_data = 64'd0,
   output reg                 s_valid = 1'b0,
@@ -84,6 +87,7 @@ module pfb_select #(
   wire        bnk   = swap ? ~bank : bank;   // the bank for this bin
   wire        mbit  = bnk ? r_m1 : r_m0;
   reg  [31:0] frame = 32'd0;
+  assign frame_count = frame;
   reg  [$clog2(NSEL+1)-1:0] nsel = 0;
   reg         en_f = 1'b0;                   // enabled at this frame's start
   wire        en_now = start ? enable : en_f;

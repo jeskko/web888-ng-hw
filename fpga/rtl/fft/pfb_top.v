@@ -42,6 +42,7 @@ module pfb_top #(
   output wire        bins_done,          // a burst written (interrupt)
   output wire        bins_overflow,
   output wire [31:0] bins_frames,
+  output wire [31:0] bins_number,        // the next bins header's frame number
   output wire [31:0] bins_drops,
   output wire        bins_bresp_err,
 
@@ -168,7 +169,7 @@ module pfb_top #(
     .clk(clk), .ce(1'b1), .enable(bn_run),
     .in_re(re), .in_im(im), .in_k(k), .in_valid(valid),
     .mask_we(mask_we), .mask_addr(mask_addr), .mask_data(mask_data),
-    .gen_req(gen_req), .gen(gen), .truncated(truncated),
+    .gen_req(gen_req), .gen(gen), .truncated(truncated), .frame_count(bins_number),
     .s_data(bn_d), .s_valid(bn_v), .s_first(bn_f));
 
   axi_ring_writer #(.FIFO_AW(9), .FRAME(NSEL + 1), .VARLEN(1), .FIFO_STYLE("block")) bins_dma (

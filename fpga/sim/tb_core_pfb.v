@@ -387,6 +387,17 @@ module tb_core_pfb;
       check("stamp tuner position", st_tpos[f] - st_tpos[f-1], PPS_PERIOD);
       check("stamp bins position", st_bpos[f] - st_bpos[f-1], PPS_PERIOD);
     end
+    // the bins position counts the frames' header numbers: the header last
+    // in memory is within a burst or so of the stamp's (bursts of 16
+    // words: 8 one-bin frames, and the FIFO)
+    r32(STS + 32'h40, d);
+    w = 0;
+    for (i = d[15:0] * 16 - 1; i >= 0 && i >= d[15:0] * 16 - 64 && w == 0; i = i - 1)
+      if (rx_mem.mem[i][63:44] == {16'h5042, 4'd1}) w = rx_mem.mem[i];
+    $display("     last bins header %0d, the stamp's next %0d", w[31:0], st_bpos[2] / BINS_D);
+    check("stamp bins counter is the header number",
+          w[63:44] == {16'h5042, 4'd1} && w[31:0] + 16 >= st_bpos[2] / BINS_D &&
+          w[31:0] < st_bpos[2] / BINS_D + 16, 1);
 
     if (errors == 0) $display("tb_core_pfb: PASSED");
     else             $display("tb_core_pfb: FAILED (%0d errors)", errors);

@@ -108,20 +108,26 @@ pipeline delay.
 |---|---|---|
 | 0x5C | u32 | stamp sequence: edges since control bit 7 rose (0: none yet) |
 | 0x60 | u64 | the sample counter (0x28) at the edge |
-| 0x68 | u32 | stream 0's frame counter at the edge: RX frames written (0x30; the bins tuner's in the channelizer build) |
+| 0x68 | u32 | stream 0's frame counter at the edge: RX frames written since RX start (0x30; the bins tuner's in the channelizer build) |
 | 0x6C | u32 | ADC clocks since that counter last moved (0 on the clock it moved) |
-| 0x70 | u32 | stream 1's frame counter: bin frames written (0x48; 0 in the RX build) |
+| 0x70 | u32 | stream 1's frame counter: the next bins header's frame number (frames started since configuration, written or not; 0 in the RX build) |
 | 0x74 | u32 | ADC clocks since that counter last moved (0 in the RX build) |
 
-The edge is at frame `frames + phase / D` of a stream that admits a frame
-every D clocks (RX: 256 · R2; bins: 2048; the tuner: 10240 for HF, 8192
-for VHF), counted as the frame counters count (at admission into the
-ring writer's FIFO). The words change once a second. Read 0x5C, the rest,
+A stream makes a frame every D clocks (RX: 256 · R2; bins: 2048; the
+tuner: 10240 for HF, 8192 for VHF). For RX the counter moves as a frame's
+last word enters the ring writer's FIFO, so the edge is at
+`frames + phase / D` in frames written since RX start (frame n is the
+n-th written, from 0; FIFO drops aren't counted). For the bins it moves as
+a frame's header leaves `pfb_select`, so the edge is
+`phase` clocks into the frame with header number `frames − 1`: at
+`frames − 1 + phase / D` in header numbers, the numbers the ring's frames
+carry. The words change once a second. Read 0x5C, the rest,
 then 0x5C again, and retry if it moved. The edge is the pin synchronised
 over 2 clocks, the same for every edge. Like the PPS FIFO, the stamp
 clears when control bit 7 falls, and with the datapath reset (PLL unlock).
 In `sim/tb_core.v` and `sim/tb_core_pfb.v` the sample counter and each
-stream's position move by exactly the PPS period between edges.
+stream's position move by exactly the PPS period between edges, and in
+`sim/tb_core_pfb.v` the bins counter is the next header's number.
 
 In the RX build STS 0x40..0x58 (the channelizer's) read 0.
 

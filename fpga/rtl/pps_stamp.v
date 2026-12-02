@@ -11,11 +11,13 @@
 //              that the words it read belong to one edge: read seq, the
 //              rest, seq again)
 //   sample     the free-running ADC sample counter (STS 0x28)
-//   frames[s]  stream s's frame counter (its ring writer's `frames`)
+//   frames[s]  stream s's frame counter (RX: its ring writer's `frames`;
+//              bins: pfb_select's header number)
 //   phase[s]   ADC clocks since that counter last moved
 //
-// so the edge sits at frame frames[s] + phase[s] / (clocks per frame) of
-// stream s, and at sample `sample`: with the second the GPS names, every
+// so the edge sits phase[s] clocks after stream s's counter last moved
+// (register-map.md says where that is in each stream's frames), and at
+// sample `sample`: with the second the GPS names, every
 // frame gets a UTC time to a clock (8 ns at 122.88 MHz) plus the stream's
 // fixed pipeline delay. Everything is in the ADC clock domain.
 

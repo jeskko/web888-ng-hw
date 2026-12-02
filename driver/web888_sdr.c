@@ -59,7 +59,7 @@
 
 #define CFG_SIZE	0xb4	/* stock 0xa0; 0xa0.. the channelizer's */
 #define STS_SIZE	0x58	/* stock maps 0x18; 0x18.. are extensions */
-#define STS_MAP		0x5c	/* with the zoom engine's word */
+#define STS_MAP		0x78	/* with the zoom engine's word and the PPS stamp */
 #define PPS_SIZE	0x1000
 #define EV_SIZE		0x200
 #define EV_MAP		0x204	/* with the zoom engine's job word */
@@ -115,6 +115,10 @@
 #define STS_PW_CHUNKS	0x50
 #define STS_PW_DROPS	0x54
 #define STS_ZOOM	0x58	/* [31:28] 1: the engine; 25 bad job, 24 overflow, [20:16] free, [15:0] done */
+#define STS_STAMP_SEQ	0x5c	/* the PPS stamp; 0 past the end of older bitstreams */
+#define STS_STAMP_SAMPLE 0x60
+#define STS_STAMP_FRAMES 0x68	/* stream s: frames 0x68 + 8s, phase 0x6c + 8s */
+#define STS_STAMP_END	0x78
 #define ZOOM_QUEUE	16
 
 #define SIG_OPEN	0x0e5d
@@ -583,7 +587,7 @@ static int pl_attach(struct zsdr *z)
 	z->signature = sig;
 	z->ext = (sig >> 16) == SIG_OPEN;
 	z->pfb = pfb;
-	z->zoom = pfb && z->sts_len >= STS_MAP && z->ev_len >= EV_MAP &&
+	z->zoom = pfb && z->sts_len >= STS_ZOOM + 4 && z->ev_len >= EV_MAP &&
 		  (sts_r32(z, STS_ZOOM) >> 28) == 1;
 	z->build_id = z->ext ? sts_r32(z, STS_BUILD) : 0;
 
@@ -697,6 +701,29 @@ static void fill_stats(struct zsdr *z, struct zsdr_stats *st)
 	st->rx_frames_dropped = sts_r32(z, STS_RX_DROPS);
 	st->rx_bursts = sts_r32(z, STS_RX_BURSTS);
 	st->wf_bursts = sts_r32(z, STS_WF_BURSTS);
+}
+
+/* read seq, the words, seq again: the same edge's, or -EAGAIN */
+static int read_stamp(struct zsdr *z, struct zsdr_pps_stamp *ps)
+{
+	int tries, s;
+
+	memset(ps, 0, sizeof(*ps));
+	ps->size = sizeof(*ps);
+	if (!z->ext || z->sts_len < STS_STAMP_END)
+		return -ENODEV;
+	for (tries = 0; tries < 3; tries++) {
+		ps->seq = sts_r32(z, STS_STAMP_SEQ);
+		ps->sample = sts_r32(z, STS_STAMP_SAMPLE) |
+			     (u64)sts_r32(z, STS_STAMP_SAMPLE + 4) << 32;
+		for (s = 0; s < 2; s++) {
+			ps->frames[s] = sts_r32(z, STS_STAMP_FRAMES + 8 * s);
+			ps->phase[s] = sts_r32(z, STS_STAMP_FRAMES + 8 * s + 4);
+		}
+		if (sts_r32(z, STS_STAMP_SEQ) == ps->seq)
+			return 0;
+	}
+	return -EAGAIN;
 }
 
 /* the channelizer build's ioctls */
@@ -985,6 +1012,15 @@ static long zsdr_ioctl_locked(struct zsdr *z, unsigned int cmd,
 		if (!pps_count(z))
 			return -EBUSY;
 		return put_user(readl(z->pps), (u32 __user *)up);
+
+	case ZSDR_PPS_STAMP: {
+		struct zsdr_pps_stamp ps;
+
+		r = read_stamp(z, &ps);
+		if (r)
+			return r;
+		return copy_to_user(up, &ps, sizeof(ps)) ? -EFAULT : 0;
+	}
 
 	case ZSDR_GET_STATS: {
 		struct zsdr_stats st;

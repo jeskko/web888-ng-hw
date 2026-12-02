@@ -129,6 +129,19 @@ static void t_basic(void)
 	CHECK(stats(&st) == 0 && st.size == sizeof(st) && st.signature == sig &&
 	      st.ext == (unsigned)ext,
 	      "GET_STATS size %u ext %u build %08x", st.size, st.ext, st.build_id);
+	{
+		struct zsdr_pps_stamp ps = { 0 };
+		int r = ioctl(fd, ZSDR_PPS_STAMP, &ps);
+
+		/* seq is 0 without an edge (no GPS) and with older bitstreams */
+		if (ext)
+			CHECK(r == 0 && ps.size == sizeof(ps),
+			      "PPS_STAMP seq %u sample %llu frames %u+%u %u+%u",
+			      ps.seq, (unsigned long long)ps.sample,
+			      ps.frames[0], ps.phase[0], ps.frames[1], ps.phase[1]);
+		else
+			CHECK(r < 0 && errno == ENODEV, "PPS_STAMP (stock): ENODEV");
+	}
 
 	CHECK(ioctl(fd, ZSDR_SET_GPIO, 0x15 | ZSDR_GPIO_LED) == 0 &&
 	      ioctl(fd, ZSDR_GET_GPIO, &g) == 0 && g == (0x15 | ZSDR_GPIO_LED),

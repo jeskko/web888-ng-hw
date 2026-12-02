@@ -293,6 +293,22 @@ the bytes between them. Look through the Clock tab, or with
     at 0 unless a reference (another GPS-timed machine on the LAN, PTP)
     shows a steady offset.
 
-Not covered yet, and needs the FPGA first: µs sample timestamps. That
-means latching the sample counter (STS 0x28) at each PPS edge next to the
-period, so that each edge ties a sample number to a UTC second.
+11. **Sample times (the PPS stamp).** Needs a bitstream with the stamp
+    (`fpga/doc/register-map.md`, "PPS stamp"), the driver with
+    `ZSDR_PPS_STAMP`, and a server with the stamp in the hw loop
+    (`server/doc/api.md` §8.6). First `zsdr-test` with web888d stopped:
+    `PPS_STAMP seq` non-zero and climbing between runs, the tuner's
+    phase under 10240 (8192 VHF), the bins' under 2048. Then with
+    web888d: `pps.stamps` climbs once a second and `pps.stamps_skipped`
+    stays put once `gps.pps.steady` is 3 or more; the timebase message
+    (the page's Receiver clock line, `.timebase` in the Clock tab) says
+    `gps`, ±5 µs, and an `adc_ppm` near `clock_ppm` after a minute. A
+    climbing `stamps_skipped` with a steady pair: the log and the
+    hw loop's checks (the frames read against the stamp's counter).
+12. **The chain's delay.** The stamp's RX time takes off the CIC
+    group delay (206 µs for the bins tuner); the bins take off the
+    polyphase filter's and an estimate of the FFT's (±17 µs). Measure
+    both with a pulse-synchronous signal at the antenna input (the
+    receiver's PPS through an attenuator, a fast edge every second, is
+    enough): the edge in the samples should fall at its UTC second.
+    Record the residual for each stream; it replaces the allowances.

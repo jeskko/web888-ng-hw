@@ -59,6 +59,10 @@ Extensions (open bitstream):
 * `ZSDR_GET_STATS`: FPGA extension registers (build id, flags, ADC
   overflow and peak, frame/burst/drop counters) and the driver's overrun
   counters.
+* `ZSDR_PPS_STAMP`: the sample counter and the RX and bins stream
+  positions (frame + ADC clocks into it) at the last GPS PPS edge, read
+  whole (sequence number before and after; `EAGAIN` if an edge kept
+  moving them). For sample timestamps to a clock plus the pipeline delay.
 * sysfs on the platform device: `signature`, `bitstream`.
 
 The channelizer bitstream (signature 0x0E5D0010, `websdr_pfb.bit`;

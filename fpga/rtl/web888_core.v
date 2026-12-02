@@ -356,6 +356,7 @@ module web888_core #(
   wire        pfb_bins_ovf, pfb_bins_berr, pfb_power_ovf, pfb_power_berr;
   wire [3:0]  pfb_gen;
   wire [31:0] pfb_bins_frames, pfb_bins_drops, pfb_power_lines, pfb_power_drops;
+  wire [31:0] pfb_bins_number;
   wire [4:0]  zoom_free;
   wire [15:0] zoom_done;
   wire        zoom_ovf, zoom_bad;
@@ -364,7 +365,7 @@ module web888_core #(
   assign {pfb_bins_ptr, pfb_power_ptr, pfb_bins_done, pfb_power_done, pfb_trunc,
           pfb_bins_ovf, pfb_bins_berr, pfb_power_ovf, pfb_power_berr, pfb_gen,
           pfb_bins_frames, pfb_bins_drops, pfb_power_lines, pfb_power_drops,
-          zoom_free, zoom_done, zoom_ovf, zoom_bad} = 0;
+          pfb_bins_number, zoom_free, zoom_done, zoom_ovf, zoom_bad} = 0;
 
   // ---------------------------------------------------------------- RX
   wire        rx_wv;
@@ -562,6 +563,7 @@ module web888_core #(
     .gen_req(gen_req), .gen(pfb_gen), .truncated(pfb_trunc),
     .bins_addr(bins_addr), .bins_len_m1(bins_len), .bins_ptr(pfb_bins_ptr),
     .bins_done(pfb_bins_done), .bins_overflow(pfb_bins_ovf), .bins_frames(pfb_bins_frames),
+    .bins_number(pfb_bins_number),
     .bins_drops(pfb_bins_drops), .bins_bresp_err(pfb_bins_berr),
     .power_enable(power_en), .power_frames(power_frames), .power_addr(power_addr),
     .power_len_m1(power_len), .power_ptr(pfb_power_ptr), .power_done(pfb_power_done),
@@ -785,7 +787,7 @@ module web888_core #(
   wire [63:0]  stamp_frames, stamp_phase;
   pps_stamp #(.NS(2)) stamp (
     .clk(clk), .rst(rst_dp), .en(pps_en), .edge_pulse(pps_edge),
-    .sample(sample_count), .frames({pfb_bins_frames, rx_frames}),
+    .sample(sample_count), .frames({pfb_bins_number, rx_frames}),
     .seq(stamp_seq), .sample_at(stamp_sample),
     .frames_at(stamp_frames), .phase_at(stamp_phase));
 

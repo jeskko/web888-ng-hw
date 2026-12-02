@@ -186,6 +186,26 @@ struct zsdr_pfb_zoom_info {
 #define ZSDR_PFB_ZOOM_INFO	_IOR(ZSDR_IOC_TYPE, 0x27, struct zsdr_pfb_zoom_info)
 
 /*
+ * What the streams were doing at the last GPS PPS edge (STS 0x5C..0x74,
+ * fpga/doc/register-map.md "PPS stamp"), D ADC clocks a frame. Stream 0
+ * is RX (the channelizer build's tuner): the edge at frames[0] +
+ * phase[0] / D in frames written since RX start. Stream 1 the
+ * channelizer's bins (0 in the RX build): at frames[1] - 1 + phase[1] / D
+ * in the frames' header numbers. seq counts edges since PPS start and is 0 until the first edge,
+ * and with a bitstream older than the stamp. ENODEV without extension
+ * registers; EAGAIN if an edge kept moving the words while they were read.
+ */
+struct zsdr_pps_stamp {
+	__u32 size;			/* sizeof(struct zsdr_pps_stamp) */
+	__u32 seq;
+	__u64 sample;			/* the ADC sample counter (STS 0x28) */
+	__u32 frames[2];
+	__u32 phase[2];
+};
+
+#define ZSDR_PPS_STAMP		_IOR(ZSDR_IOC_TYPE, 0x28, struct zsdr_pps_stamp)
+
+/*
  * poll()/select() on /dev/zynqsdr: POLLIN when a running RX, WF, bins or
  * power stream has new data, POLLPRI when the PPS FIFO is not empty.
  */
