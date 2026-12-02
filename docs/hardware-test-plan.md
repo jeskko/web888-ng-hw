@@ -224,3 +224,75 @@ open driver `web888-sdr`, no bitstream loaded at boot), console attached:
 ## 5. Revert
 
 Copy the `.orig` files back, or restore the baseline image.
+
+## 6. GPS (a unit with an antenna)
+
+What is built and tested without a fix is in `server/doc/api.md` §8.6:
+web888d reads the receiver's NMEA (`/dev/ttyPS1`, 9600 8N1) and the
+kernel's PPS edges (`/dev/pps0`), and sends chrony the clock's error at
+each edge (`refclock SOCK /run/chrony.gps.sock refid GPS`). The ADC clock
+loop takes the FPGA's PPS periods. The remote unit has no antenna: its
+receiver says `ANTENNA OPEN` and sees a couple of GLONASS satellites
+through the open connector, with no fix and no pulses.
+
+Needs: server with `[gps]` (main after v0.19.0) and chrony.conf with the
+GPS refclock (os main after v0.17.1). On an older image, add the line to
+a copy of chrony.conf and run chronyd from it, as the remote unit's trial
+did. Antenna with a view of the sky; the receiver's own antenna feed
+powers an active antenna.
+
+Don't read `/dev/ttyPS1` by hand while web888d runs: two readers split
+the bytes between them. Look through the Clock tab, or with
+`wget -qO- --header "Authorization: Bearer $TOKEN" http://127.0.0.1:8073/api/admin/clock`
+(`.gps`, `.pps`), and in the `gps_*` and `pps_*` metrics.
+
+1. **The receiver.** `gps.antenna` "OK" (it says "OPEN" without one and
+   "SHORT" on a short circuit), the tracked satellites climb, and a 3D fix
+   follows (`gps.fix`; a cold start can take minutes). Note what
+   `gps.texts` says (firmware, model). If `gps.bad` climbs and
+   `sentences` doesn't, the speed is wrong (`[gps] baud`).
+2. **The pulse in the kernel.** `cat /sys/class/pps/pps0/assert` twice,
+   a second apart: the sequence number after `#` grows by one. Most
+   receivers pulse only with a fix. Without pulses but with a fix, check
+   the bitstream: PPS goes to EMIO GPIO 54 (`fpga/doc/register-map.md`);
+   the channelizer build routes it as the others do.
+3. **Pairing.** `gps.pps.steady` counts seconds; `gps.pps.unpaired` and
+   `breaks` stay put. With NTP synchronised, `gps.pps.offset_s` must be
+   within a millisecond or so of 0. A steady **±1 s** means the receiver
+   names the next pulse in its report, not the last: set
+   `[gps] label_shift_s` to the opposite sign (`-1` for +1 s) and write
+   down which receiver does it. `gps.fix.report_offset_s` is how long
+   after the edge the report starts (about -0.05 to -0.5 s).
+4. **chrony.** `chronyc -n sources`: `#* GPS` within a minute or two,
+   NTP servers `-` or `+` beside it, offsets of a few ms at most between
+   them. `chronyc tracking`: reference GPS, stratum 1, RMS offset in
+   µs. `gps.pps.send_errors` climbing means chrony has no such socket:
+   the refclock line is missing.
+5. **The ADC clock.** `pps_periods_total` climbs once a second;
+   `pps_last_period_clocks` is 122 880 000 ± ppm × 122.88; `clock_ppm`
+   (and the log's "clock: ADC ... channels retuned") settles. Compare it
+   with the time-code stations' `adc_ppm` (the carriers). On the remote
+   unit the carriers gave +0.31 ppm; each board's crystal differs.
+   `pps_rejected_total` should stay near 0 once locked.
+6. **The time-code stations against GPS.** With chrony on GPS, each
+   station's `offset_ms` is its calibration error alone: check RBU,
+   MSF, DCF77 and DCF39 (calibrated against NTP on the remote unit) and
+   calibrate WWVH. Record the site's locator, since the path delay depends on it.
+7. **Locator.** `[gps] locator = true`: the Skimmers tab's locator and
+   the uploads take the fix's 6 characters (held for 5 reports).
+8. **Losing it.** Unplug the antenna: `antenna` "OPEN", the fix and the
+   pulses stop, `steady` 0, no more samples, chrony goes back to NTP
+   (`GPS` unreachable). Plug it back in: all of it returns by itself.
+9. **Without the network.** Boot with the Ethernet unplugged (or NTP
+   blocked): the clock starts at the image's build time and chrony steps
+   it once GPS pairs (`makestep 1 3`: the first updates may step). Check
+   that the GPS sample is the first update; if a minute of LF came
+   first, a step may come only from the LF samples.
+10. **`pps_delay_ms`.** The receiver's pulse is good to tens of ns. The
+    cable adds ~5 ns/m and pps-gpio's interrupt adds some µs: leave it
+    at 0 unless a reference (another GPS-timed machine on the LAN, PTP)
+    shows a steady offset.
+
+Not covered yet, and needs the FPGA first: µs sample timestamps. That
+means latching the sample counter (STS 0x28) at each PPS edge next to the
+period, so that each edge ties a sample number to a UTC second.
