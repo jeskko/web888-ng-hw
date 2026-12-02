@@ -22,6 +22,10 @@
 #   --ssh-port N             host port forwarded to guest 22 (default 2222)
 #   --hpsdr-port N           host UDP port forwarded to guest 1024 (default 1024)
 #   --smp N                  CPUs (default 2)
+#   --no-internet            the guest reaches nothing outside (qemu's
+#                            restrict=on; the forwarded ports still work):
+#                            for a real station's configuration, which
+#                            would upload spots
 #   --bootrom                boot as the board's boot ROM does: BOOT.BIN
 #                            from the SD card's first (FAT) partition, its
 #                            first-stage loader (FSBL / U-Boot SPL) at 0 on
@@ -79,6 +83,7 @@ while [ $# -gt 0 ]; do
     --ssh-port) SSH_PORT=$2; shift 2 ;;
     --hpsdr-port) HPSDR_PORT=$2; shift 2 ;;
     --smp) SMP=$2; shift 2 ;;
+    --no-internet) RESTRICT=,restrict=on; shift ;;
     --bootrom) BOOTROM=1; shift ;;
     --kernel) KERNEL=$2; shift 2 ;;
     --initrd) INITRD=$2; shift 2 ;;
@@ -88,7 +93,7 @@ while [ $# -gt 0 ]; do
     --snapshot) SNAPSHOT=,snapshot=on; shift ;;
     --log) LOG=1; shift ;;
     --) shift; EXTRA=("$@"); break ;;
-    -h|--help) sed -n '3,33p' "$0"; exit 0 ;;
+    -h|--help) sed -n '3,37p' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 1 ;;
     esac
 done
@@ -143,5 +148,5 @@ exec "$QEMU" -M "web888,mac=${EEPROM_MAC:-$MAC}${BOOT_MODE:+,boot-mode=$BOOT_MOD
     -display none -serial mon:stdio \
     "${BOOT[@]}" \
     -drive "if=sd,index=0,format=raw,file=$SD$SNAPSHOT" \
-    -nic "user,mac=$MAC,hostfwd=tcp::$WEB_PORT-:8073,hostfwd=tcp::$SSH_PORT-:22,hostfwd=udp::$HPSDR_PORT-:1024" \
+    -nic "user${RESTRICT:-},mac=$MAC,hostfwd=tcp::$WEB_PORT-:8073,hostfwd=tcp::$SSH_PORT-:22,hostfwd=udp::$HPSDR_PORT-:1024" \
     "${PL[@]}" "${EXTRA[@]}"
