@@ -228,7 +228,9 @@ Copy the `.orig` files back, or restore the baseline image.
 ## 6. GPS (a unit with an antenna)
 
 What is built and tested without a fix is in `server/doc/api.md` §8.6:
-web888d reads the receiver's NMEA (`/dev/ttyPS1`, 9600 8N1) and the
+web888d reads the receiver's NMEA (`/dev/ttyPS1`, 8N1; it sets the
+receiver from its default 9600 to `[gps] baud`, 38400, at each start:
+9600 can't carry its output) and the
 kernel's PPS edges (`/dev/pps0`), and sends chrony the clock's error at
 each edge (`refclock SOCK /run/chrony.gps.sock refid GPS`). The ADC clock
 loop takes the FPGA's PPS periods. The remote unit has no antenna: its
@@ -249,8 +251,9 @@ the bytes between them. Look through the Clock tab, or with
 1. **The receiver.** `gps.antenna` "OK" (it says "OPEN" without one and
    "SHORT" on a short circuit), the tracked satellites climb, and a 3D fix
    follows (`gps.fix`; a cold start can take minutes). Note what
-   `gps.texts` says (firmware, model). If `gps.bad` climbs and
-   `sentences` doesn't, the speed is wrong (`[gps] baud`).
+   `gps.texts` says (firmware, model). `gps.baud` 38400 (`baud_set`
+   true after a power cycle: the log says "set to 38400"). If `gps.bad`
+   climbs and `sentences` doesn't, the speed is wrong (`[gps] baud`).
 2. **The pulse in the kernel.** `cat /sys/class/pps/pps0/assert` twice,
    a second apart: the sequence number after `#` grows by one. Most
    receivers pulse only with a fix. Without pulses but with a fix, check
