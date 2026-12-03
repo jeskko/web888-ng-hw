@@ -20,6 +20,11 @@
 #      in, the unit makes up a password that logs in;
 #      from os v0.14.0: chronyd running, no timesyncd, its socket; after
 #      v0.14.0: the Clock tab's NTP for the LAN opens and closes UDP 123)
+#   SSH host keys (images with ssh_host_key): a new card serves ed25519
+#   only (1.); ssh_host_key = rsa serves a new 3072-bit RSA key alone (2.);
+#   an unknown type falls back to the default, ed25519 and the RSA key the
+#   unit has, neither made anew, and a client that knows only the RSA key
+#   logs in with strict checking (3.)
 #   4. safe mode (images from web888-ng-os v0.9.3): asked for in
 #      web888.txt, then by the boot loader with no tries left in either
 #      slot (web888d without the radio, the SDR driver not loaded, the
@@ -124,6 +129,12 @@ txt() { # web888.txt from lines
 	printf '%s\r\n' "$@" | mcopy -o -i "$FAT" - ::web888.txt
 }
 fat() { mcopy -i "$FAT" "::$1" - 2> /dev/null | tr -d '\r'; }
+# (-T 30: each connection starts a dropbear, slow in the emulator)
+keyscan() { ssh-keyscan -T 30 -p $SSH_PORT "$@" 127.0.0.1 2> /dev/null | grep -v '^#'; }
+# the host key types served, sorted; a type's fingerprint and bits
+hostkeys() { keyscan | awk '{print $2}' | sort | tr '\n' ' '; }
+hkfp() { keyscan -t "$1" | ssh-keygen -lf - 2> /dev/null | awk '{print $2}'; }
+hkbits() { keyscan -t "$1" | ssh-keygen -lf - 2> /dev/null | awk '{print $1}'; }
 
 echo "== 1. first boot"
 # the boot loader update's: u-boot.img changed, still booting
@@ -152,6 +163,14 @@ check "root slot A" on 'grep -q rauc.slot=A /proc/cmdline'
 check "eth0 (not renamed)" on 'test -e /sys/class/net/eth0'
 check "web888-setup ran" on 'systemctl is-active web888-setup'
 check "hostname from web888.txt" on 'test "$(hostname)" = emu888'
+if on 'grep -q ssh_host_key /usr/sbin/web888-setup'; then
+	hostkey=1
+	check "host key: ed25519 only on a new card" test "$(hostkeys)" = "ssh-ed25519 "
+	ed1=$(hkfp ed25519)
+	hk_rsa="ssh_host_key = rsa" hk_bad="ssh_host_key = dsa"
+else
+	hostkey=0 hk_rsa="" hk_bad=""
+fi
 check "web888d running" on 'systemctl is-active web888d'
 # web888d's log names the file it loaded
 on 'for i in $(seq 30); do journalctl -b -u web888d | grep -q "bitstream: /" && break; sleep 2; done'
@@ -218,18 +237,26 @@ check "password line reads (set)" grep -q '^admin_password = (set)$' < <(fat web
 check "no made-up password file" test -z "$(fat web888-password.txt)"
 fat web888-setup.log > "$W/setup1.log"
 check "web888-setup.log on the FAT" grep -q 'no problems' "$W/setup1.log"
+[ $hostkey = 1 ] && check "log: ed25519 host key made" grep -q 'SSH host keys: ed25519 (made now)' "$W/setup1.log"
 cat "$W/setup1.log"
 
 echo "== 2. static network"
 txt "hostname = emu888" "admin_password = (set)" "network = static" \
 	"address = 10.0.2.15/24" "gateway = 10.0.2.2" "dns = 10.0.2.3" \
-	"ssh_key = $(cat "$W/key.pub")"
+	"ssh_key = $(cat "$W/key.pub")" ${hk_rsa:+"$hk_rsa"}
 boot 'login:' 900 || bad "no login prompt"
 [ $bootloader = 1 ] && check "boot loader: the written one boots" grep -q 'web888: slot A' <<< "$("$VM" log)"
 wait_ssh || bad "no SSH on the static address"
 check "static address" on 'grep -q "^Address=10.0.2.15/24" /run/systemd/network/10-web888.network'
 check "no DHCP" on '! grep -q "^DHCP" /run/systemd/network/10-web888.network'
 check "admin password unchanged" on 'journalctl -b -u web888-setup | grep -q "admin password: as before"'
+if [ $hostkey = 1 ]; then
+	check "host key: ssh_host_key = rsa, RSA alone" test "$(hostkeys)" = "ssh-rsa "
+	check "host key: RSA 3072 bits" test "$(hkbits rsa)" = 3072
+	check "host key: ed25519 kept, unused" on 'test -s /config/ssh/dropbear_ed25519_host_key'
+	rsa1=$(hkfp rsa)
+	keyscan -t rsa > "$W/known_rsa"
+fi
 # from os v0.17.0 (web888-ng-os PRs #6, #7): several ssh_key lines, and a
 # made-up admin password that works with the image's BusyBox (od had no
 # -A, -t, -N: the password came out empty). For 3.: no admin password.
@@ -253,7 +280,7 @@ if [ $newsetup = 1 ]; then
 	rm -f "$W/key2" "$W/key2.pub"
 	ssh-keygen -q -t ed25519 -N '' -C sd-image-test-2 -f "$W/key2"
 	txt "hostname = emu888" "ssh_key = $(cat "$W/key.pub")" "ssh_key = not-a-key" \
-		"ssh_key = $(cat "$W/key2.pub")" "ssh_key ="
+		"ssh_key = $(cat "$W/key2.pub")" "ssh_key =" ${hk_bad:+"$hk_bad"}
 fi
 boot '(login:|no slot has tries left)' 1500 || bad "no login prompt"
 log=$("$VM" log)
@@ -266,6 +293,13 @@ if [ $newsetup = 1 ]; then
 	SSH2[5]=$W/key2
 	check "SSH with the second key" "${SSH2[@]}" true
 	check "two keys in authorized_keys" on 'test "$(grep -c . /run/web888/ssh/authorized_keys)" = 2'
+	if [ $hostkey = 1 ]; then
+		check "host keys: the default, ed25519 and the RSA key" test "$(hostkeys)" = "ssh-ed25519 ssh-rsa "
+		check "host key: ed25519 the same as at first" test "$(hkfp ed25519)" = "$ed1"
+		check "host key: RSA the same as before" test "$(hkfp rsa)" = "$rsa1"
+		check "a client that knows only the RSA key: no warning" ssh -q -p $SSH_PORT -i "$W/key" \
+			-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$W/known_rsa" -o ConnectTimeout=5 root@127.0.0.1 true
+	fi
 	check "admin hash made" on 'grep -q admin_hash /config/web888d.toml'
 	pw=$(on 'tr -d "\r" < /boot/web888-password.txt | sed -n "s/^    \([0-9a-f]*\)$/\1/p"')
 	check "made-up password: 16 hex digits" grep -Eqx '[0-9a-f]{16}' <<< "$pw"
@@ -280,6 +314,10 @@ if [ $newsetup = 1 ]; then
 	check "log: two keys" grep -q 'SSH: on for root with 2 keys from web888.txt' "$W/setup3.log"
 	check "log: the line that is no key" grep -q 'PROBLEM: ssh_key (2.): not a public key line' "$W/setup3.log"
 	check "log: password made by the unit" grep -q 'admin password: made by the unit' "$W/setup3.log"
+	if [ $hostkey = 1 ]; then
+		check "log: the unknown host key type" grep -q 'PROBLEM: ssh_host_key: "dsa" is not' "$W/setup3.log"
+		check "log: host keys served" grep -q 'SSH host keys: ed25519, rsa' "$W/setup3.log"
+	fi
 fi
 
 if [ $safe_mode = 1 ]; then
