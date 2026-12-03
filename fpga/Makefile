@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Web-888 open FPGA
 #   make tables      regenerate ROM tables (rtl/gen)
-#   make sim         run all simulations (Icarus Verilog) + analysis
+#   make sim         run all simulations (Icarus Verilog) + analysis; they
+#                    are independent: make -j$(nproc) -O sim
 #   make hf / vhf    build bitstreams with Vivado (PATH or local.mk)
 #   make ci          build both on the project's CI runner (scripts/ci-build.sh)
 #   make pfb         the channelizer bitstream (web888_core PFB = 1)
@@ -23,12 +24,13 @@ RTL    := $(wildcard rtl/*.v) rtl/gen/rx_gain_rom.v
 TABLES := rtl/gen/sincos_qw.mem rtl/gen/rx_gain_rom.v rtl/gen/tune_fir.mem rtl/gen/tune_fir_d4.mem rtl/gen/zoom_win.mem
 SIMLIB := sim/models/unisim_models.v sim/axi_mem_slave.v
 
-.PHONY: all tables sim sim-nco sim-core sim-core-pfb sim-tune sim-fft sim-split sim-fir sim-chain sim-zoom pfb pfb_vhf pfb-ooc hf vhf ci clean
+.PHONY: all tables sim sim-nco sim-core sim-core-pfb sim-core-pfb-hf sim-core-pfb-vhf sim-tune sim-tune-d5 sim-tune-d4 sim-fft sim-split sim-fir sim-chain sim-zoom pfb pfb_vhf pfb-ooc hf vhf ci clean
 
 all: sim
 
 tables: $(TABLES)
-$(TABLES): scripts/gen_tables.py
+# one run makes them all (grouped: make -j runs it once)
+$(TABLES) &: scripts/gen_tables.py
 	$(PYTHON) scripts/gen_tables.py
 
 sim: sim-nco sim-core sim-core-pfb sim-tune sim-fft sim-split sim-fir sim-chain sim-out sim-top sim-zoom
@@ -77,11 +79,13 @@ sim-top: | sim/out
 
 # the bins tuner alone, bit-exact against scripts/tune_model.py: the HF
 # build's (decimating by 5) and the VHF build's (by 4)
-sim-tune: $(TABLES) | sim/out
+sim-tune: sim-tune-d5 sim-tune-d4
+sim-tune-d5: $(TABLES) | sim/out
 	$(IVERILOG) -g2012 -Wall -I rtl -o sim/out/tb_tune.vvp sim/tb_tune.v rtl/fft/pfb_tune.v rtl/fft/sincos32.v
 	cd sim && $(VVP) -n out/tb_tune.vvp | tee out/tb_tune.log
 	grep -q "tb_tune: PASSED" sim/out/tb_tune.log
 	$(PYTHON) scripts/tune_model.py check sim/out/tune_in.txt sim/out/tune_out.txt
+sim-tune-d4: $(TABLES) | sim/out
 	$(IVERILOG) -g2012 -Wall -I rtl -P tb_tune.DEC=4 -P 'tb_tune.COEF="../rtl/gen/tune_fir_d4.mem"' -o sim/out/tb_tune_d4.vvp sim/tb_tune.v rtl/fft/pfb_tune.v rtl/fft/sincos32.v
 	cd sim && $(VVP) -n out/tb_tune_d4.vvp | tee out/tb_tune_d4.log
 	grep -q "tb_tune: PASSED" sim/out/tb_tune_d4.log
@@ -94,11 +98,13 @@ sim-zoom: $(TABLES) | sim/out
 	grep -q "tb_zoom: PASSED" sim/out/tb_zoom.log
 	$(PYTHON) scripts/zoom_model.py check sim/out/zoom_in.txt sim/out/zoom_out.txt
 
-sim-core-pfb: $(TABLES) | sim/out
+sim-core-pfb: sim-core-pfb-hf sim-core-pfb-vhf
+sim-core-pfb-hf: $(TABLES) | sim/out
 	$(IVERILOG) -g2012 -Wall -I rtl -o sim/out/tb_core_pfb.vvp sim/tb_core_pfb.v $(SIMLIB) $(RTL) \
 	  $(PFB_RTL) rtl/fft/pfb_select.v rtl/fft/pfb_power.v rtl/fft/pfb_zoom.v rtl/fft/pfb_top.v rtl/fft/pfb_tune.v rtl/fft/sincos32.v
 	cd sim && $(VVP) -n out/tb_core_pfb.vvp | tee out/tb_core_pfb.log
 	grep -q "tb_core_pfb: PASSED" sim/out/tb_core_pfb.log
+sim-core-pfb-vhf: $(TABLES) | sim/out
 	$(IVERILOG) -g2012 -Wall -I rtl -P tb_core_pfb.VHF=1 -P 'tb_core_pfb.TCOEF="../rtl/gen/tune_fir_d4.mem"' \
 	  -o sim/out/tb_core_pfb_vhf.vvp sim/tb_core_pfb.v $(SIMLIB) $(RTL) \
 	  $(PFB_RTL) rtl/fft/pfb_select.v rtl/fft/pfb_power.v rtl/fft/pfb_zoom.v rtl/fft/pfb_top.v rtl/fft/pfb_tune.v rtl/fft/sincos32.v

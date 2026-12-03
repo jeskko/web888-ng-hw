@@ -20,7 +20,9 @@ module tb_core_pfb;
   localparam real FS     = VHF ? 98.304e6 : 122.88e6;
   localparam real TCLK   = 1.0e9 / FS;
   localparam real F1     = FS * 100.0 / 4096.0;  // bin 100, -12 dBFS
-  localparam integer PPS_PERIOD = 100000;
+  // a short PPS period: the stamp checks wait for three edges (each
+  // period is about 70 s of tb_core_pfb); not a multiple of any frame
+  localparam integer PPS_PERIOD = 25000;
 
   // ---------------------------------------------------------------- clocks
   reg adc_clk = 0;

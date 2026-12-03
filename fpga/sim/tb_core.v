@@ -11,7 +11,9 @@ module tb_core;
   localparam real TCLK   = 1.0e9 / FS;
   localparam real F1     = 7.0745e6;     // tone 1, -6 dBFS
   localparam real F2     = 14.2005e6;    // tone 2, -12 dBFS
-  localparam integer PPS_PERIOD = 100000;
+  // a short PPS period: the stamp checks wait for three edges (each
+  // period is about 70 s of tb_core_pfb); not a multiple of any frame
+  localparam integer PPS_PERIOD = 25000;
   localparam integer RX_DECIM   = 5;      // fs_out = 96 kHz
   localparam integer RX_FRAMES  = 320;
   localparam integer NRX        = 12;

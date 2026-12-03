@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y iverilog python3-numpy
-      - run: make -C fpga sim PYTHON=python3
+      - run: make -C fpga -j"$(nproc)" -O sim PYTHON=python3
 
   # Bitstreams on the project's self-hosted Vivado runner (web888-ng-os
   # ci/runner, instance "hw"). Never for pull requests (fork code must not
@@ -44,10 +44,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: simulate
-        # Icarus Verilog and numpy are in the runner image (web888-ng-os
+        # in parallel (each testbench is one single-threaded vvp; the
+        # longest, tb_core_pfb's HF or VHF run, sets the time). Icarus
+        # Verilog and numpy are in the runner image (web888-ng-os
         # ci/runner/Containerfile); the frozen HF/VHF designs too (they
         # share the NCO, the register file and the ring writer)
-        run: make -C fpga sim PYTHON=python3
+        run: make -C fpga -j"$(nproc)" -O sim PYTHON=python3
       - name: licence
         # warns 30 days ahead (exit 2), fails if expired or missing (1)
         run: fpga/scripts/licence-check.sh > licence.txt || [ $? -eq 2 ]
