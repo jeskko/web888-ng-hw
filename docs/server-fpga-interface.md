@@ -264,14 +264,14 @@ samp_wait_us = 8192 * decim / ADC * 1e6                      (:389)
 
 | Function | Implementation | Ref |
 |---|---|---|
-| Si5351 | PS I2C bus 0 (`/dev/i2c-0`, `i2c@e0004000`), addr 0x60. CLK0 = ADC clock, 8 mA. CLK2 = optional GPSDO/ext output (`ext_ADC_freq`); **measured 2026-12-03 (second unit): CLK2 drives the EXT CLK connector** (10 MHz from PLLB, 2 mA: −36 dBFS at the HF input with small antennas on both connectors, −111 dBFS with EXT CLK open, i.e. board-internal leakage ~15 dB over the floor; 20 MHz −36 dBc). As left by the FSBL: reg 3 = 0xfe (only CLK0 on), reg 15 = 0 (both PLLs from the crystal), CLK1-7 powered down. The PLL ref is `fw_printenv refclock` (default 24.576 MHz) or 10 MHz if ext. **Not via FPGA.** The bus also carries the 24c64 EEPROM (MAC) used at kernel boot, so it is on MIO pins, not EMIO *(inference)*. | `zynq/peri.cpp:31-106`, `si5351/i2c.cpp:43`, `zynq/stub.cpp` (`eeprom_refclock`) |
+| Si5351 | PS I2C bus 0 (`/dev/i2c-0`, `i2c@e0004000`), addr 0x60. CLK0 = ADC clock, 8 mA. CLK2 = optional GPSDO/ext output (`ext_ADC_freq`); **measured 2026-12-03 (second unit): CLK2 drives the EXT CLK connector** (10 MHz from PLLB, 2 mA: −36 dBFS at the HF input with small antennas on both connectors, −111 dBFS with EXT CLK open, i.e. board-internal leakage ~15 dB over the floor; 20 MHz −36 dBc). As left by the FSBL: reg 3 = 0xfe (only CLK0 on), reg 15 = 0 (both PLLs from the crystal), CLK1-7 powered down. The PLL ref is `fw_printenv refclock` (default 24.576 MHz) or 10 MHz if ext. **Not via FPGA.** EXT CLK details in §9. The bus also carries the 24c64 EEPROM (MAC) used at kernel boot, so it is on MIO pins, not EMIO *(inference)*. | `zynq/peri.cpp:31-106`, `si5351/i2c.cpp:43`, `zynq/stub.cpp` (`eeprom_refclock`) |
 | GPS-disciplined clock | PPS tick count → moving average → `adc_clock_corrected`. Optional `gps_corr`: a PID loop (Kp 1.4, Ki 0.15, Kd 0.01) trims the Si5351 PLL via `set_correction()`. The FPGA PPS counter is the feedback sensor. | `init/clk.cpp:245-310`, `zynq/peri.cpp:181-221` |
 | GPS PPS counter | `PPS_START`/`PPS_READ` (§3.3). Needs a 32-bit counter of ADC clocks latched on each PPS rising edge, plus a "new value" flag (the driver returns EBUSY otherwise). | `gps/gps.cpp:146-160` |
 | GPS data | gpsd over UART (not FPGA) | `gps/gps.cpp:164-172` |
 | ADC overflow / clip | **not implemented** (stubs) | §2.1 |
 | Dither / PGA | GPIO bits 6/7 (LTC2208 pins) | §2.1 |
 | Attenuator | `AD8370_SET` ioctl (0.5 dB code, PE4312). The DT gives the driver MIO GPIOs 10-13 + 49 (see §6), so the attenuator is probably bit-banged from PS MIO, not PL *(inference)*. `app/test_vga.c` holds the AD8370 VGA gain table from the RX-888 heritage. | `peri.cpp:136-148` |
-| HF/air RF switch, ext/int clock select | `MODE_SET`, `CLK_SET` ioctls (likely MIO GPIO, *inference*) | `peri.cpp:122,150-156` |
+| HF/air RF switch, ext/int clock select | `MODE_SET`, `CLK_SET` ioctls; `CLK_SET` drives MIO 49 raw (§9.4) | `peri.cpp:122,150-156` |
 | Antenna switch | GPIO bits 0-5, 6 ports | `extensions/ant_switch/ant_switch.cpp:24-73` |
 | LED | GPIO bit 8, a single LED (`led_set_one` ignores the index) | `zynq/leds.cpp:66-72` |
 | Fan / temperature / XADC | **none** in server code | grep |
@@ -335,3 +335,118 @@ cores (axi_cfg_register, axi_sts_register, axis fifo readers, CIC, DDS) are the 
 5. GPIO outputs: antenna[5:0], LTC2208 DITH, PGA, LED.
 6. Interrupts to IRQ_F2P[3:0] as the driver needs (e.g. RX FIFO threshold, WF ready ×2, PPS).
 7. Optional improvements the software already has hooks for: a 48-bit sample timestamp in the RX stream (`rx->ticks`, `rx_sound.cpp:530`), and an ADC overflow counter (`fpga_setovmask`, `fpga_setadclvl`, `SND_FLAG_ADC_OVFL`).
+
+---
+
+## 9. EXT CLK connector
+
+Clean-room facts from `zynq/`, `init/clk.cpp`, `si5351/`, `main.cpp`, `web/kiwi/admin_sdr.js` and the stock
+driver disassembly (`firmware-20260919/zynqsdr_text.S`). Register numbers are Si5351 registers. Refs without a
+directory are in `upstream/server/`.
+
+### 9.1 Settings and where they act
+
+| Key | Store | Read by | Effect | Ref |
+|---|---|---|---|---|
+| `ext_ADC_clk` (bool, default false) | cfg | clock init | Si5351 reference frequency becomes 10 MHz (else `fw_printenv refclock`, default 24 576 000). `CLK_SET` argument 0 (else 1). Nothing else. Restart needed (admin "w3-restart"). Toggling it in the admin page also zeroes `cfg.clk_adj`. | `init/clk.cpp:190-198`, `zynq/peri.cpp:50-56,122`, `rx/rx_init.cpp:290`, `web/kiwi/admin_sdr.js:236-241,684-692` |
+| `ext_ADC_freq` (int Hz, default 0) | cfg | clock init | > 0: CLK2 programmed once at start (§9.5). **Not gated by `ext_ADC_clk`** in the code, although the admin text says the output is disabled while the external reference is on. | `init/clk.cpp:192-193`, `zynq/peri.cpp:102-106`, `admin_sdr.js:255-263` |
+| `ADC_clk2_corr` (0-5, default 1 = continuous) | cfg | clock init | GPS software correction of the ADC clock value; 0 also stops the hardware trim (§9.6) | `init/clk.cpp:188-189,252-256`, `clk.h:63-70` |
+| `gps_corr` (bool, no default written; missing = false) | admin cfg | every PID step | GPS hardware trim of the Si5351 PLLs (§9.6) | `zynq/peri.cpp:190-197`, `admin_sdr.js:279` |
+| `-ext` command-line flag → the global ext-clock flag | — | — | Overwritten unconditionally by `ext_ADC_clk` before use, so the flag has no effect on hardware. The global flag only (a) prints "switching to external ADC clock.." and sleeps 100 ms after web server start, (b) goes to the client as `ext_clk=` in the version message; the client stores it and never reads it. It does **not** touch the Si5351 or `CLK_SET`. | `main.cpp:167-168,301-303,318-322`, `rx/rx_cmd.cpp:753-754`, `web/kiwi/kiwi.js:104,3045-3046` |
+
+The nominal ADC clock (122.88 MHz HF) is the same in both modes; the code assumes the
+external reference is exactly 10.000 MHz. *(inference: a 10 MHz source off by x ppm moves the ADC clock by x ppm,
+which only the GPS correction can see.)*
+
+### 9.2 Order of operations at start (server, both modes)
+
+FSBL source is not in the tree; the server reprograms the chip completely and reads nothing the FSBL left except
+through its own library reset. The FSBL never selects CLKIN (reg 15 = 0 as left, §5). `ext_ADC_clk` is applied **only
+by the server**.
+
+| # | Step | Registers / call | Ref |
+|---|---|---|---|
+| 1 | clock init, then peripheral init | — | `main.cpp:246-247` |
+| 2 | Wait for device ready | read reg 0 until bit 7 (SYS_INIT) = 0; ≤ 100 tries, 1 ms apart; fail → panic | `si5351/si5351.cpp:95-109`, `zynq/peri.cpp:58-62` |
+| 3 | Crystal load | reg 183 = 0x12 (load bits [7:6] = 00, "0 pF", plus the fixed 0b010010 pattern) | `si5351.cpp:112` |
+| 4 | Reference frequency | **no register write**: the library just records 10 MHz (ext) or `refclock` as the XA/XB input frequency. Reg 15 (PLL source, CLKIN divider) is **never written**: both PLLs stay on the XA/XB input in both modes. CLKIN divider: none (≤ 30 MHz). | `si5351.cpp:114-119,1214-1246` |
+| 5 | Correction 0 ppb | rewrites PLLA (regs 26-33) and PLLB (34-41) from not-yet-set values (clamped to 600 MHz VCO); overwritten in step 6 | `si5351.cpp:123,771-777` |
+| 6 | Library reset | regs 16-23 = 0x80 (all outputs powered down), then regs 16-23 = 0x0C (**all CLK0-7 powered up**, MultiSynth source, PLLA, fractional, 2 mA, not inverted). PLLA and PLLB = 800 MHz (regs 26-41). CLK6/7 to PLLB (reg 22/23 bit 5). Regs 162-164 = 0. Reg 177 = 0x20 (PLLA reset), then 0x80 (PLLB reset). Reg 3: each bit set in turn → 0xFF (all outputs disabled). | `si5351.cpp:140-201` |
+| 7 | ADC clock CLK0 | see §9.3 | `zynq/peri.cpp:67-85` |
+| 8 | CLK0 drive | reg 16 bits [1:0] = 3 (8 mA) | `peri.cpp:82`, `si5351.cpp:702-728` |
+| 9 | Lock check | **airband only**: up to 10 × (sleep 10 ms, read regs 0 and 1); OK when SYS_INIT = 0 and LOL_B = 0, else panic. HF/narrowband: no check. | `peri.cpp:86-98`, `si5351.cpp:1514-1537` |
+| 10 | CLK2 | if `ext_ADC_freq` > 0, §9.5 | `peri.cpp:102-106` |
+| 11 | Bitstream | `websdr_hf.bit` or `websdr_vhf.bit` (vhf for airband or ADC < 100 MHz) written to `/dev/xdevcfg` | `peri.cpp:108-114` |
+| 12 | Driver open | `/dev/zynqsdr` | `peri.cpp:116-121` |
+| 13 | `CLK_SET` | 0x40045A02, argument **by value**: 0 if `ext_ADC_clk`, else 1 | `peri.cpp:122`, `zynq/ioctl.h:12-13` |
+| 14 | `MODE_SET`, attenuator 0 | — | `peri.cpp:125-128` |
+
+No delays other than steps 2 and 9. Nothing waits for the PLL to settle before the bitstream load or after
+`CLK_SET`. There is no later re-run: the Si5351 is programmed once per server start.
+
+### 9.3 PLL and MultiSynth values for CLK0 (as the library computes them)
+
+Feedback ratio a + b/c with c = 10^6 when fractional. With the default 24.576 MHz reference every
+PLL is integer; with 10 MHz every PLL used for the ADC clock is fractional.
+
+| Mode | ADC clock | PLL, VCO | MS0 | Ratio from 24.576 MHz | Ratio from 10 MHz | PLL reset | Ref |
+|---|---|---|---|---|---|---|---|
+| HF | 122.88 MHz | PLLA 737.28 MHz | 6, integer (VCO max 900 MHz / f = 7, the library turns 7 into 6) | 30 | 73 + 728000/10^6 | reg 177 = 0x20 after MS0 (> 100 MHz path) | `si5351.cpp:238-292,1357-1385` |
+| narrowband | 61.44 MHz | PLLA stays at 800 MHz from the reset (≤ 100 MHz path, PLL not recomputed) | 13 + 20833/10^6 (fractional) | 32 + 552083/10^6 | 80 (integer) | none after MS0 | `si5351.cpp:293-317` |
+| airband 0 | 98.304 MHz | PLLB 786.432 MHz (CLK0 moved to PLLB: reg 16 bit 5) | 8, integer | 32 | 78 + 643200/10^6 | reg 177 = 0x80 | `peri.cpp:68-78`, `si5351.cpp:438-487`, `init/clk.cpp:48-66` |
+| airband 1 | 110.592 MHz | PLLB 663.552 MHz | 6, integer | 27 | 66 + 355200/10^6 | reg 177 = 0x80 | same |
+
+Airband order (the library's manual-PLL path): reg 3 bit 0 set (CLK0 off), MS0 regs 42-49 + reg 44 R/DIVBY4 bits + reg 16
+bit 6 (MS0_INT), PLLB regs 34-41, PLL reset, reg 3 bit 0 cleared. HF order: reg 3 bit 0 cleared first (first
+frequency set), then PLLA regs 26-33, MS0 regs 42-49, reg 16 bit 6 (set only when the PLL ratio is an even integer,
+i.e. with 24.576 MHz but not with 10 MHz), PLL reset. *(inference: fractional feedback with 10 MHz gives
+somewhat more PLL spurs than the integer ratios; there is no code choosing 10 MHz-friendly ratios.)*
+
+### 9.4 `CLK_SET`, the select GPIO and the 188 MHz case
+
+| Fact | Ref |
+|---|---|
+| The driver sets DT GPIO index 4 (PS MIO 49) to raw level 1 when the argument is non-zero, else 0; the DT "active low" flag does not apply to the raw setter. 0 → MIO 49 low = "EXT CLK", 1 → high = "INT CLK". Nothing else (no FPGA register). | `firmware-20260919/zynqsdr_text.S` (ioctl case at c0487914), `boot.dts` `zynqsdr` `gpios`, `hw/docs/stock-driver.md` |
+| At driver probe all five GPIOs are requested with flags 0, i.e. outputs driven **low**: the select line sits at "EXT CLK" from probe until the server's `CLK_SET`. The server programs the Si5351 (and, in airband, checks the lock) **before** `CLK_SET`, so in internal mode those steps run while the line still selects external. | `zynqsdr_text.S` probe (`devm_gpio_request_one` loop, r2 = 0), `peri.cpp:58-122` |
+| `CLK_SET` is tied only to `ext_ADC_clk` (§9.1). | `peri.cpp:50-56` |
+| What the line switches: the server never selects CLKIN (reg 15 untouched) yet tells the library the XA/XB input is 10 MHz in external mode, so the external 10 MHz must reach the Si5351's XA input through a switch in front of it, replacing the 24.576 MHz oscillator; the 0 pF load setting fits an oscillator (not a crystal) on XA. The ADC is never clocked directly from the connector. *(inference)* | `si5351.cpp:112-119`, `peri.cpp:58` |
+| 187.85 MHz with `CLK_SET 0` and nothing connected: 187.85 × 6 = 1127 MHz, above the 900 MHz VCO maximum. With CLK0 = PLLA / 6 as the server sets it for HF, this is the unlocked PLL's VCO at its upper limit with no reference on XA. *(inference)* | `hw/docs/channelizer.md` (§ PFB on the production unit) |
+
+### 9.5 CLK2 (`ext_ADC_freq`)
+
+| Fact | Ref |
+|---|---|
+| Programmed once at peripheral init, after CLK0 (and the airband lock check), before the bitstream load. Never re-programmed; only the GPS trim (§9.6) moves it, through its PLL. Server shutdown sets CLK0 to 0 Hz and leaves CLK2 alone. | `peri.cpp:102-106,158-162` |
+| Source: PLLA (reg 18 bit 5 cleared; already PLLA after the reset). HF: shares PLLA (737.28 MHz) with CLK0. Airband: CLK0 is on PLLB, PLLA stays at 800 MHz from the reset. Narrowband: shares PLLA at 800 MHz. | `peri.cpp:103`, `si5351.cpp:163,839-859` |
+| Frequency ≤ 100 MHz: MultiSynth 2 fractional on the existing PLL (a + b/10^6; e.g. 10 MHz = 73.728 on 737.28 MHz, 80 on 800 MHz), MS2_INT cleared, **no PLL reset**, R divider only below 512 kHz (R = 2…128, output ≥ 4 kHz), reg 3 bit 2 cleared on this first set. | `si5351.cpp:293-317,1602-1636` |
+| Frequency > 100 MHz: refused (returns 1, ignored by the caller, CLK2 stays disabled) when CLK0 on the same PLL is already > 100 MHz (HF). Otherwise it would recompute the PLL. Upper clamp 225 MHz; MS ratio ≥ 6, so ≤ PLL/6 (122.88 MHz on HF). | `si5351.cpp:226-292` |
+| Drive: reg 18 bits [1:0] = 3, **8 mA**. | `peri.cpp:105` |
+| External mode: nothing disables or powers down CLK2. With `ext_ADC_freq` > 0 and `ext_ADC_clk` both set, CLK2 runs (from the external 10 MHz). With `ext_ADC_freq` = 0, CLK2 is powered (reg 18 = 0x0C from the reset) but output-disabled (reg 3 bit 2 = 1). Regs 24/25 (disable state) are **never written**, so a disabled CLK2 is in the state the FSBL/power-on left there (power-on default: low, not high-Z *(datasheet, check on the unit)*). | `si5351.cpp:153-160,195-200`, grep: no reg 24/25 writes |
+| Connector sharing: the code has no direction control for EXT CLK and never mentions CLKIN. The admin text puts the external reference on "the external clock connector or pad", and CLK2 was measured at the same connector (§5). *(inference: if both share the connector, a disabled CLK2 driving low, or an enabled CLK2, loads the external reference; whether the select GPIO also isolates CLK2 is not visible in software.)* "Pad" appears only in that admin text; no code refers to a separate pad *(inference: wording carried over from KiwiSDR)*. | `admin_sdr.js:240-241` |
+
+### 9.6 GPS correction
+
+| Fact | Ref |
+|---|---|
+| Sensor: a PPS task reads the FPGA's ADC-clock count per PPS (`PPS_READ`) every second and calls the clock correction with each non-zero count once a GPS solution time exists. At task start the hardware trim is reset to 0. | `gps/gps.cpp:146-160` |
+| Software layer (`ADC_clk2_corr` ≠ 0): count = new clock estimate. Outlier window ±100 ppm for the first sample (or after > 8 consecutive outliers), else ±1 ppm. Accepted samples go into a 32-period modified moving average, which becomes the ADC clock value used for NCO and sample-rate maths; manual adjustment is dropped. The modulo modes (2/5/15/30 min) only gate when channels pick up the new value. With `ADC_clk2_corr` = 0 the function returns before anything, including the hardware trim. | `init/clk.cpp:245-385` |
+| Hardware layer: after every accepted sample (before the modulo gating) the error (average − nominal) in **ppb** goes to a PID step. If admin `gps_corr` is false, the PID is reset and the correction set to 0 (registers written only if it was non-zero). Else every 4th call: CMSIS-DSP float PID, Kp 1.4, Ki 0.15, Kd 0.01, output (int ppb, no clamp) → correction for the XA/XB reference. | `init/clk.cpp:308-310`, `zynq/peri.cpp:181-221` |
+| What the correction does: the library scales its idea of the reference frequency by the ppb value and **rewrites both PLLs' feedback registers** (26-33 and 34-41) at their current target frequencies. No MultiSynth rewrite, no PLL reset. So it trims every output: CLK0 (ADC) and CLK2 alike. | `si5351.cpp:500-571,771-777,1280-1295` |
+| External mode: no check on `ext_ADC_clk` anywhere in this path; the trim acts the same with the 10 MHz reference (it is the same "XO" correction slot). | `peri.cpp:188-221` |
+| Rate and limits: one PID update per 4 accepted PPS samples (≈ 4 s); the only bound is indirect (the ±100 ppm / ±1 ppm outlier windows and the PLL ratio clamps 15..90). | `peri.cpp:186,199-203`, `init/clk.cpp:266-280`, `si5351.h:57-58` |
+
+### 9.7 Signal checks and fallback
+
+| Fact | Ref |
+|---|---|
+| Reg 0 is read only at init (SYS_INIT) and, in airband only, for SYS_INIT and LOL_B after programming. LOL_A and LOS (bit 4) are parsed but never acted on. There is no periodic status read. | `si5351.cpp:95-109`, `peri.cpp:86-98` |
+| No detection of a missing external reference and **no fallback to the 24.576 MHz oscillator**: `CLK_SET 0` stays until restart. The only indirect symptom is the GPS software layer rejecting samples outside the ±100 ppm window. | grep: status read only at `peri.cpp:90-93` |
+
+### 9.8 Other bits an implementer needs
+
+* The Si5351 library keeps feedback ratios 15..90 and VCO 600..900 MHz; with a 10 MHz reference
+  the reachable VCO range is 600-900 MHz unchanged (ratios 60-90). `si5351.h:43-58`.
+* `app/test-driver.cpp:29-40` (test tool) uses a 27 MHz reference and passes a pointer to `CLK_SET`, which the
+  driver reads as non-zero = internal. Not used in production.
+* The refclock reader's comment says "default to 27M" but the value is 24 576 000. `zynq/stub.cpp:21-34`.
+* The ADC clock value reported to clients and used by extensions is the GPS-corrected value, in both modes. `init/clk.cpp:214-234`, `rx/rx_server_ajax.cpp:741-742`.
