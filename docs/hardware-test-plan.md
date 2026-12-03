@@ -284,8 +284,13 @@ the bytes between them. Look through the Clock tab, or with
 7. **Locator.** `[gps] locator = true`: the Skimmers tab's locator and
    the uploads take the fix's 6 characters (held for 5 reports).
 8. **Losing it.** Unplug the antenna: `antenna` "OPEN", the fix and the
-   pulses stop, `steady` 0, no more samples, chrony goes back to NTP
-   (`GPS` unreachable). Plug it back in: all of it returns by itself.
+   pulses stop, `steady` 0, no more samples, the timebase goes to `ntp`.
+   chrony by itself would keep `#* GPS` (reach 0): ~10 s after the last
+   sample web888d logs "GPS taken out of its choice",
+   `pps.chrony_noselect` is true and `chronyc -n sources` shows `GPS`
+   without `*` and an NTP server `*` (stratum 2). Plug it back in: the
+   fix, pulses and timebase return by themselves, and 30 steady seconds
+   later the log says "chrony may select GPS" and `#* GPS` follows.
 9. **Without the network.** Boot with the Ethernet unplugged (or NTP
    blocked): the clock starts at the image's build time and chrony steps
    it once GPS pairs (`makestep 1 3`: the first updates may step). Check
