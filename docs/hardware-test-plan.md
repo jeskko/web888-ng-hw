@@ -313,9 +313,13 @@ the bytes between them. Look through the Clock tab, or with
     `gps`, ±5 µs, and an `adc_ppm` near `clock_ppm` after a minute. A
     climbing `stamps_skipped` with a steady pair: the log and the
     hw loop's checks (the frames read against the stamp's counter).
-12. **The chain's delay.** The stamp's RX time takes off the CIC
-    group delay (206 µs for the bins tuner); the bins take off the
-    polyphase filter's and an estimate of the FFT's (±17 µs). Measure
+12. **The chain's delay.** The stamp's RX time takes off the
+    receivers' chain: the CIC group delay for the DDCs; for the bins
+    tuner (server 49a3877) the bins' lateness plus its decimator's
+    59.5 frames and pass, 1223 µs at HF (the CIC figure, 206 µs, before:
+    ~1 ms late, found with DCF77's phase code, 2026-12-04); the bins
+    take off the polyphase filter's and an estimate of the FFT's
+    (±17 µs). Measure
     both with a pulse-synchronous signal at the antenna input (the
     receiver's PPS through an attenuator, a fast edge every second, is
     enough): the edge in the samples should fall at its UTC second.
