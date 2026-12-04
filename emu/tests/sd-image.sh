@@ -132,7 +132,9 @@ fat() { mcopy -i "$FAT" "::$1" - 2> /dev/null | tr -d '\r'; }
 # (-T 30: each connection starts a dropbear, slow in the emulator)
 keyscan() { ssh-keyscan -T 30 -p $SSH_PORT "$@" 127.0.0.1 2> /dev/null | grep -v '^#'; }
 # the host key types served, sorted; a type's fingerprint and bits
-hostkeys() { keyscan | awk '{print $2}' | sort | tr '\n' ' '; }
+# (an empty scan is tried again: right after boot dropbear can drop the
+# first connection; v0.18.1's run saw it once)
+hostkeys() { local k i; for i in 1 2 3; do k=$(keyscan | awk '{print $2}' | sort | tr '\n' ' '); [ -n "$k" ] && break; sleep 5; done; echo "$k"; }
 hkfp() { keyscan -t "$1" | ssh-keygen -lf - 2> /dev/null | awk '{print $2}'; }
 hkbits() { keyscan -t "$1" | ssh-keygen -lf - 2> /dev/null | awk '{print $1}'; }
 
