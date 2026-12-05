@@ -268,9 +268,10 @@ with open(sys.argv[1], "ab") as f:
 	for _ in $(seq 50); do [ -s "$W/syslog-port" ] && break; sleep 0.1; done
 	port=$(cat "$W/syslog-port")
 	cfg=$(api "https://127.0.0.1:$WEB_PORT/api/admin/config")
-	# [syslog] as in the saved settings, with these changes
+	# [syslog] as in the saved settings ("file" of the GET), with these
+	# changes
 	set_syslog() {
-		python3 -I -c 'import json, sys; c = json.load(sys.stdin); c.setdefault("syslog", {}).update(json.loads(sys.argv[1])); print(json.dumps(c))' "$1" <<< "$cfg" |
+		python3 -I -c 'import json, sys; c = json.load(sys.stdin)["file"]; c.setdefault("syslog", {}).update(json.loads(sys.argv[1])); print(json.dumps(c))' "$1" <<< "$cfg" |
 			api -f -o /dev/null -X PUT --data-binary @- "https://127.0.0.1:$WEB_PORT/api/admin/config"
 	}
 	check "system log: on" set_syslog "{\"server\": \"10.0.2.2:$port\", \"transport\": \"udp\", \"system\": true, \"events\": []}"
@@ -279,12 +280,14 @@ with open(sys.argv[1], "ab") as f:
 	on 'logger -t emutest netlogd-probe'
 	check "the journal reaches the server" bash -c "for i in \$(seq 60); do grep -q netlogd-probe '$rx' && exit 0; sleep 1; done; exit 1"
 	check "boot messages too (the kernel's)" grep -q ' kernel ' "$rx"
-	check "web888d's own lines stay out" bash -c "! grep -q ' web888d ' '$rx'"
+	# by app-name (RFC 5424's fourth field): systemd's lines may name
+	# web888d in their text
+	check "web888d's own lines stay out" bash -c "! awk '\$4 == \"web888d\"' '$rx' | grep -q ."
 	check "system log: off" set_syslog '{"system": false}'
 	check "netlogd stopped" on 'for i in $(seq 30); do systemctl -q is-active systemd-netlogd || exit 0; sleep 1; done; exit 1'
 	check "its settings gone" on '! test -e /run/systemd/netlogd.conf.d/web888d.conf'
-	kill $rxpid 2> /dev/null
-	wait $rxpid 2> /dev/null
+	kill $rxpid 2> /dev/null || true
+	wait $rxpid 2> /dev/null || true
 fi
 check "admin hash in /config" on 'grep -q admin_hash /config/web888d.toml'
 check "tunnel clients installed" on 'test -x /usr/bin/frpc -a -x /usr/bin/cloudflared -a -x /usr/bin/rathole -a -x /usr/bin/chisel'
