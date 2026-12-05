@@ -19,7 +19,10 @@
 #      key and no admin password, none in /config either: both keys log
 #      in, the unit makes up a password that logs in;
 #      from os v0.14.0: chronyd running, no timesyncd, its socket; after
-#      v0.14.0: the Clock tab's NTP for the LAN opens and closes UDP 123)
+#      v0.14.0: the Clock tab's NTP for the LAN opens and closes UDP 123;
+#      from os v0.20.0: no BusyBox syslogd, [syslog] system starts
+#      systemd-netlogd and the journal reaches a receiver on the host,
+#      without web888d's lines, and stops it again)
 #   SSH host keys (images with ssh_host_key): a new card serves ed25519
 #   only (1.); ssh_host_key = rsa serves a new 3072-bit RSA key alone (2.);
 #   an unknown type falls back to the default, ed25519 and the RSA key the
@@ -224,6 +227,56 @@ if on 'test -e /usr/lib/systemd/system/chronyd.service' > /dev/null 2>&1; then
 		check "NTP for the LAN: off" api -f -o /dev/null -d '{"enabled":false}' "https://127.0.0.1:$WEB_PORT/api/admin/clock/serve"
 		check "chrony serves no one again" on 'for i in 1 2 3 4 5 6 7 8 9 10; do grep -qE "^ *[0-9]+: [0-9A-F]+:007B " /proc/net/udp /proc/net/udp6 || exit 0; sleep 1; done; exit 1'
 	fi
+fi
+# the system log to a syslog server (web888d's [syslog] system, by
+# systemd-netlogd; os v0.20.0): no BusyBox syslogd, netlogd idle until
+# it's set; then the journal, boot messages included, reaches a UDP
+# receiver on the host (the guest's 10.0.2.2) without web888d's own
+# lines; off again: netlogd stopped, its settings gone
+if on 'test -e /usr/lib/systemd/system/systemd-netlogd.service' > /dev/null 2>&1; then
+	check "no BusyBox syslogd or klogd" on '! pidof syslogd klogd'
+	check "netlogd idle without the setting" on '! systemctl -q is-active systemd-netlogd'
+	jar="$W/cookies.txt"
+	api() { curl -sk --max-time 20 -b "$jar" -c "$jar" -H 'Content-Type: application/json' "$@"; }
+	api -o /dev/null -d '{"password":"test-password-1","admin":true}' "https://127.0.0.1:$WEB_PORT/api/login"
+	rx="$W/syslog-rx.txt"
+	: > "$rx"
+	rm -f "$W/syslog-port"
+	python3 -I -c '
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 0))
+open(sys.argv[2], "w").write(str(s.getsockname()[1]))
+s.settimeout(300)
+with open(sys.argv[1], "ab") as f:
+    try:
+        while True:
+            f.write(s.recvfrom(65535)[0] + b"\n")
+            f.flush()
+    except socket.timeout:
+        pass
+' "$rx" "$W/syslog-port" &
+	rxpid=$!
+	for _ in $(seq 50); do [ -s "$W/syslog-port" ] && break; sleep 0.1; done
+	port=$(cat "$W/syslog-port")
+	cfg=$(api "https://127.0.0.1:$WEB_PORT/api/admin/config")
+	# [syslog] as in the saved settings, with these changes
+	set_syslog() {
+		python3 -I -c 'import json, sys; c = json.load(sys.stdin); c.setdefault("syslog", {}).update(json.loads(sys.argv[1])); print(json.dumps(c))' "$1" <<< "$cfg" |
+			api -f -o /dev/null -X PUT --data-binary @- "https://127.0.0.1:$WEB_PORT/api/admin/config"
+	}
+	check "system log: on" set_syslog "{\"server\": \"10.0.2.2:$port\", \"transport\": \"udp\", \"system\": true, \"events\": []}"
+	check "netlogd running" on 'for i in $(seq 30); do systemctl -q is-active systemd-netlogd && exit 0; sleep 1; done; exit 1'
+	check "netlogd's settings from web888d" on "grep -qx 'Address=10.0.2.2:$port' /run/systemd/netlogd.conf.d/web888d.conf"
+	on 'logger -t emutest netlogd-probe'
+	check "the journal reaches the server" bash -c "for i in \$(seq 60); do grep -q netlogd-probe '$rx' && exit 0; sleep 1; done; exit 1"
+	check "boot messages too (the kernel's)" grep -q ' kernel ' "$rx"
+	check "web888d's own lines stay out" bash -c "! grep -q ' web888d ' '$rx'"
+	check "system log: off" set_syslog '{"system": false}'
+	check "netlogd stopped" on 'for i in $(seq 30); do systemctl -q is-active systemd-netlogd || exit 0; sleep 1; done; exit 1'
+	check "its settings gone" on '! test -e /run/systemd/netlogd.conf.d/web888d.conf'
+	kill $rxpid 2> /dev/null
+	wait $rxpid 2> /dev/null
 fi
 check "admin hash in /config" on 'grep -q admin_hash /config/web888d.toml'
 check "tunnel clients installed" on 'test -x /usr/bin/frpc -a -x /usr/bin/cloudflared -a -x /usr/bin/rathole -a -x /usr/bin/chisel'
