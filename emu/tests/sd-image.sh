@@ -23,10 +23,11 @@
 #      from os v0.20.0: no BusyBox syslogd, [syslog] system starts
 #      systemd-netlogd and the journal reaches a receiver on the host,
 #      without web888d's lines, and stops it again)
-#   SSH host keys (images with ssh_host_key): a new card serves ed25519
-#   only (1.); ssh_host_key = rsa serves a new 3072-bit RSA key alone (2.);
-#   an unknown type falls back to the default, ed25519 and the RSA key the
-#   unit has, neither made anew, and a client that knows only the RSA key
+#   SSH host keys (images with ssh_host_key): a new card serves the
+#   default type only, ECDSA P-384 from os v0.20.0, ed25519 before (1.);
+#   ssh_host_key = rsa serves a new 3072-bit RSA key alone (2.); an
+#   unknown type falls back to the default, the default key and the RSA
+#   key the unit has, neither made anew, and a client that knows only the RSA key
 #   logs in with strict checking (3.)
 #   4. safe mode (images from web888-ng-os v0.9.3): asked for in
 #      web888.txt, then by the boot loader with no tries left in either
@@ -181,8 +182,15 @@ check "web888-setup ran" on 'systemctl is-active web888-setup'
 check "hostname from web888.txt" on 'test "$(hostname)" = emu888'
 if on 'grep -q ssh_host_key /usr/sbin/web888-setup'; then
 	hostkey=1
-	check "host key: ed25519 only on a new card" test "$(hostkeys)" = "ssh-ed25519 "
-	ed1=$(hkfp ed25519)
+	# the default type: ECDSA P-384 from os v0.20.0, ed25519 before
+	if on 'grep -q "^HOSTKEY_DEFAULT=ecdsa" /usr/sbin/web888-setup'; then
+		hkdef=ecdsa hkalg=ecdsa-sha2-nistp384
+	else
+		hkdef=ed25519 hkalg=ssh-ed25519
+	fi
+	check "host key: $hkdef only on a new card" test "$(hostkeys)" = "$hkalg "
+	[ $hkdef = ecdsa ] && check "host key: ECDSA on P-384" test "$(hkbits ecdsa)" = 384
+	hk1=$(hkfp $hkdef)
 	hk_rsa="ssh_host_key = rsa" hk_bad="ssh_host_key = dsa"
 else
 	hostkey=0 hk_rsa="" hk_bad=""
@@ -306,7 +314,7 @@ check "password line reads (set)" grep -q '^admin_password = (set)$' < <(fat web
 check "no made-up password file" test -z "$(fat web888-password.txt)"
 fat web888-setup.log > "$W/setup1.log"
 check "web888-setup.log on the FAT" grep -q 'no problems' "$W/setup1.log"
-[ $hostkey = 1 ] && check "log: ed25519 host key made" grep -q 'SSH host keys: ed25519 (made now)' "$W/setup1.log"
+[ $hostkey = 1 ] && check "log: $hkdef host key made" grep -q "SSH host keys: $hkdef (made now)" "$W/setup1.log"
 cat "$W/setup1.log"
 
 echo "== 2. static network"
@@ -322,7 +330,7 @@ check "admin password unchanged" on 'journalctl -b -u web888-setup | grep -q "ad
 if [ $hostkey = 1 ]; then
 	check "host key: ssh_host_key = rsa, RSA alone" test "$(hostkeys)" = "ssh-rsa "
 	check "host key: RSA 3072 bits" test "$(hkbits rsa)" = 3072
-	check "host key: ed25519 kept, unused" on 'test -s /config/ssh/dropbear_ed25519_host_key'
+	check "host key: $hkdef kept, unused" on "test -s /config/ssh/dropbear_${hkdef}_host_key"
 	rsa1=$(hkfp rsa)
 	keyscan -t rsa > "$W/known_rsa"
 fi
@@ -363,8 +371,8 @@ if [ $newsetup = 1 ]; then
 	check "SSH with the second key" "${SSH2[@]}" true
 	check "two keys in authorized_keys" on 'test "$(grep -c . /run/web888/ssh/authorized_keys)" = 2'
 	if [ $hostkey = 1 ]; then
-		check "host keys: the default, ed25519 and the RSA key" test "$(hostkeys)" = "ssh-ed25519 ssh-rsa "
-		check "host key: ed25519 the same as at first" test "$(hkfp ed25519)" = "$ed1"
+		check "host keys: the default, $hkdef and the RSA key" test "$(hostkeys)" = "$hkalg ssh-rsa "
+		check "host key: $hkdef the same as at first" test "$(hkfp $hkdef)" = "$hk1"
 		check "host key: RSA the same as before" test "$(hkfp rsa)" = "$rsa1"
 		check "a client that knows only the RSA key: no warning" ssh -q -p $SSH_PORT -i "$W/key" \
 			-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$W/known_rsa" -o ConnectTimeout=5 root@127.0.0.1 true
@@ -385,7 +393,7 @@ if [ $newsetup = 1 ]; then
 	check "log: password made by the unit" grep -q 'admin password: made by the unit' "$W/setup3.log"
 	if [ $hostkey = 1 ]; then
 		check "log: the unknown host key type" grep -q 'PROBLEM: ssh_host_key: "dsa" is not' "$W/setup3.log"
-		check "log: host keys served" grep -q 'SSH host keys: ed25519, rsa' "$W/setup3.log"
+		check "log: host keys served" grep -q "SSH host keys: $hkdef, rsa" "$W/setup3.log"
 	fi
 fi
 
