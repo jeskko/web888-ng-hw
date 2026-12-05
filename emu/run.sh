@@ -103,7 +103,8 @@ SD=${SD:-$FW/sd.img}
 INITRD=${INITRD:-$FW/initramfs.cpio.gz}
 if [ "${BOOTROM:-0}" = 1 ]; then
     [ -e "$SD" ] || { echo "missing $SD" >&2; exit 1; }
-    ROM=$EMU/build/bootrom
+    # per VM (tests/vm.sh's VM_DIR), so several can boot at once
+    ROM=${VM_DIR:-$EMU/build}/bootrom
     mkdir -p "$ROM"
     # BOOT.BIN from the first partition, as the boot ROM reads it
     off=$(sfdisk -d "$SD" | sed -n 's/.*: start= *\([0-9]*\),.*/\1/p' | head -n 1)

@@ -67,7 +67,7 @@ check() { # check DESCRIPTION COMMAND...
 
 IMG=$W/sd.img
 case $IMAGE in
-*.xz) xz -dc "$IMAGE" > "$IMG" ;;
+*.xz) xz -T0 -dc "$IMAGE" > "$IMG" ;;
 *) cp --sparse=always "$IMAGE" "$IMG" ;;
 esac
 truncate -s 2G "$IMG"
@@ -114,9 +114,9 @@ boot() { # boot WAIT_REGEX SECS
 	"$VM" wait "$1" "$2"
 }
 wait_ssh() {
-	for _ in $(seq 60); do
+	for _ in $(seq 300); do
 		on true 2> /dev/null && return 0
-		sleep 5
+		sleep 1
 	done
 	return 1
 }
@@ -124,6 +124,17 @@ power_off() {
 	on poweroff 2> /dev/null || true
 	"$VM" wait '(reboot: (Power down|System halted)|System halted)' 120 || true
 	"$VM" stop
+}
+# the power cut where a clean shutdown isn't what's tested: what the
+# guest wrote is on the card (sync), and a power-off's ~35 s are saved
+cut_power() {
+	on sync 2> /dev/null || true
+	"$VM" stop
+}
+# web888-boot-ok done (it marks the slot good a minute after web888d
+# starts): instead of a fixed wait
+boot_ok_done() {
+	on 'for i in $(seq 150); do [ "$(systemctl show -p ExecMainExitTimestampMonotonic --value web888-boot-ok)" != 0 ] && exit 0; sleep 1; done; exit 1'
 }
 txt() { # web888.txt from lines
 	printf '%s\r\n' "$@" | mcopy -o -i "$FAT" - ::web888.txt
@@ -206,8 +217,10 @@ if on 'test -e /usr/lib/systemd/system/chronyd.service' > /dev/null 2>&1; then
 		check "chrony answers on UDP 123" on 'for i in 1 2 3 4 5 6 7 8 9 10; do grep -qE "^ *[0-9]+: [0-9A-F]+:007B " /proc/net/udp /proc/net/udp6 && exit 0; sleep 1; done; exit 1'
 		check "the Clock tab shows it applied" grep -q '"applied":true' < <(api "https://127.0.0.1:$WEB_PORT/api/admin/clock")
 		# an NTP request from the guest's own LAN address (chronyd -Q asks
-		# and sets nothing); answered, not dropped
-		check "chrony answers an NTP request from the LAN" on 'a=$(ip -4 -o addr show eth0 | sed -n "s/.* inet \([0-9.]*\).*/\1/p" | sed -n 1p); chronyd -Q -f /dev/null -t 15 "pidfile /tmp/q.pid" "server $a iburst maxsamples 3" 2>&1 | grep -q "System clock wrong by"'
+		# and sets nothing); answered, not dropped. Its time limit is
+		# generous and it gets a second try: with another test's VM
+		# beside it the emulator is slower still
+		check "chrony answers an NTP request from the LAN" on 'a=$(ip -4 -o addr show eth0 | sed -n "s/.* inet \([0-9.]*\).*/\1/p" | sed -n 1p); for i in 1 2; do chronyd -Q -f /dev/null -t 45 "pidfile /tmp/q.pid" "server $a iburst maxsamples 3" 2>&1 | grep -q "System clock wrong by" && exit 0; done; exit 1'
 		check "NTP for the LAN: off" api -f -o /dev/null -d '{"enabled":false}' "https://127.0.0.1:$WEB_PORT/api/admin/clock/serve"
 		check "chrony serves no one again" on 'for i in 1 2 3 4 5 6 7 8 9 10; do grep -qE "^ *[0-9]+: [0-9A-F]+:007B " /proc/net/udp /proc/net/udp6 || exit 0; sleep 1; done; exit 1'
 	fi
@@ -217,7 +230,8 @@ check "tunnel clients installed" on 'test -x /usr/bin/frpc -a -x /usr/bin/cloudf
 check "no tunnel without its settings" on '! systemctl is-active frpc cloudflared rathole chisel && ! ls /run/web888 | grep -Eq "frpc|cloudflared|rathole|chisel"'
 check "/boot read-only again" on 'grep -q " /boot vfat ro," /proc/mounts'
 check "web UI answers" curl -sk --max-time 20 "https://127.0.0.1:$WEB_PORT/"
-on 'sleep 75; systemctl status web888-boot-ok --no-pager' > "$W/boot-ok.txt" 2>&1 || true
+boot_ok_done || bad "web888-boot-ok didn't finish"
+on 'systemctl status web888-boot-ok --no-pager' > "$W/boot-ok.txt" 2>&1 || true
 check "slot A marked good (tries 3)" on 'test "$(fw_printenv -n BOOT_A_LEFT)" = 3'
 if on 'test -x /usr/sbin/web888-bootloader'; then
 	bootloader=1
@@ -268,7 +282,7 @@ if on 'grep -q random_hex /usr/sbin/web888-setup'; then
 else
 	newsetup=0
 fi
-power_off
+cut_power
 fat web888-setup.log > "$W/setup2.log"
 check "log says static" grep -q 'network: static 10.0.2.15/24' "$W/setup2.log"
 
@@ -310,7 +324,7 @@ if [ $newsetup = 1 ]; then
 fi
 # safe mode came with web888-ng-os v0.9.3
 if on 'test -x /usr/sbin/web888-safe'; then safe_mode=1; else safe_mode=0; fi
-power_off
+cut_power
 if [ $newsetup = 1 ]; then
 	fat web888-setup.log > "$W/setup3.log"
 	check "log: two keys" grep -q 'SSH: on for root with 2 keys from web888.txt' "$W/setup3.log"
@@ -337,7 +351,7 @@ if [ $safe_mode = 1 ]; then
 	check "web888-safe refuses while web888.txt asks" on '! web888-safe leave --no-reboot'
 	# the boot loader's: no slot with tries left (A has none since 3.)
 	on 'fw_setenv BOOT_B_LEFT 0'
-	power_off
+	cut_power
 	fat web888-setup.log > "$W/setup4.log"
 	check "log says safe mode" grep -q 'SAFE MODE: safe = yes' "$W/setup4.log"
 	txt "hostname = emu888" "admin_password = (set)" "ssh_key = $(cat "$W/key.pub")"
@@ -365,7 +379,7 @@ if [ $safe_mode = 1 ]; then
 	check "out of safe mode" on '! test -e /run/web888/safe && ! grep -q web888.safe /proc/cmdline'
 	on 'for i in $(seq 45); do systemctl is-active -q web888d && break; sleep 2; done'
 	check "web888d with the radio again" on 'systemctl is-active -q web888d && ! systemctl is-active -q web888d-safe'
-	power_off
+	cut_power
 fi
 
 echo

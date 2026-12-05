@@ -39,7 +39,7 @@ check() { # check DESCRIPTION COMMAND...
 
 IMG=$W/sd.img
 case $IMAGE in
-*.xz) xz -dc "$IMAGE" > "$IMG" ;;
+*.xz) xz -T0 -dc "$IMAGE" > "$IMG" ;;
 *) cp --sparse=always "$IMAGE" "$IMG" ;;
 esac
 truncate -s 2G "$IMG"
@@ -89,9 +89,9 @@ boot() { # boot WAIT_REGEX SECS
 	"$VM" wait "$1" "$2"
 }
 wait_ssh() {
-	for _ in $(seq 60); do
+	for _ in $(seq 300); do
 		on true 2> /dev/null && return 0
-		sleep 5
+		sleep 1
 	done
 	return 1
 }
@@ -99,6 +99,17 @@ power_off() {
 	on poweroff 2> /dev/null || true
 	"$VM" wait '(reboot: (Power down|System halted)|System halted)' 120 || true
 	"$VM" stop
+}
+# the power cut where a clean shutdown isn't what's tested: what the
+# guest wrote is on the card (sync), and a power-off's ~35 s are saved
+cut_power() {
+	on sync 2> /dev/null || true
+	"$VM" stop
+}
+# web888-boot-ok done (it marks the slot good a minute after web888d
+# starts): instead of a fixed wait
+boot_ok_done() {
+	on 'for i in $(seq 150); do [ "$(systemctl show -p ExecMainExitTimestampMonotonic --value web888-boot-ok)" != 0 ] && exit 0; sleep 1; done; exit 1'
 }
 # emu_dt PARTNO: the emulator's device tree into a slot, from the guest
 emu_dt() {
@@ -204,7 +215,7 @@ wait_ssh || bad "no SSH on slot B"
 check "root slot B" on 'grep -q rauc.slot=B /proc/cmdline'
 check "slot B is the new system (no marker)" on '! test -e /ota-test-marker'
 check "web888d running on B" on 'systemctl is-active web888d'
-on 'sleep 75' || true
+boot_ok_done || bad "web888-boot-ok didn't finish on B"
 check "slot B marked good (tries 3)" test "$(env_of BOOT_B_LEFT)" = 3
 check "rauc: B good" on 'rauc status --detailed | tr -d "\033" | sed "s/\[[0-9;]*m//g" | grep -A4 "\[rootfs.1\]" | grep -q "boot status: good"'
 check "web888-boot-ok used rauc" on 'journalctl -b -u web888-boot-ok | grep -q "slot B good (rauc"'
@@ -240,7 +251,7 @@ check "slot A not booted" test "$(grep -c 'web888: slot A did not boot' <<< "$lo
 wait_ssh || bad "no SSH back on slot B"
 check "root slot B again" on 'grep -q rauc.slot=B /proc/cmdline'
 check "A has no tries left" test "$(env_of BOOT_A_LEFT)" = 0
-power_off
+cut_power
 
 echo
 if [ $fails = 0 ]; then

@@ -39,6 +39,9 @@ from the release zip and never committed.
   end to end (needs python3 `websocket-client` and `numpy`)
 * `tests/sd-image.sh`, `tests/ota.sh`: web888-ng-os's SD card image and its
   updates, booted as on a board (each script's header says what it checks)
+* `tests/release.sh NEW.wic.xz NEW.raucb PREVIOUS.img.xz`: both, side by
+  side, as for an os release (~15 min; each VM keeps its own boot ROM
+  files, so they share nothing)
 * `scripts/emu-dtb.sh`: the emulator's DT changes applied to a built DTB
 * `scripts/bootbin.py`: boot.bin partition extraction
 
