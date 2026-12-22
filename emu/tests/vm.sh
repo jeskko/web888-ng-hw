@@ -36,7 +36,7 @@ send)
 wait)
     t=${3:-120}
     for ((i = 0; i < t * 2; i++)); do
-        clean | grep -Eq -- "$2" && exit 0
+        clean | grep -E -- "$2" > /dev/null && exit 0
         sleep 0.5
     done
     echo "timeout waiting for: $2" >&2
@@ -50,7 +50,7 @@ run)
     "$0" send "echo ${m}_B; $2; echo ${m}_E\$?"
     t=${3:-60}
     for ((i = 0; i < t * 2; i++)); do
-        clean | grep -Eq "^${m}_E[0-9]+\$" && break
+        clean | grep -E "^${m}_E[0-9]+\$" > /dev/null && break
         sleep 0.5
     done
     clean | awk -v b="${m}_B" -v e="^${m}_E" \

@@ -411,7 +411,11 @@ if [ $safe_mode = 1 ]; then
 	check "web888d runs without the radio" on 'systemctl is-active -q web888d-safe && ! systemctl is-active -q web888d'
 	check "web888d says so" on 'wget -qO- http://127.0.0.1:8073/api/safe | grep -q "\"safe\":true"'
 	check "the fixed address" on 'ip -4 addr show dev eth0 | grep -q "inet 169.254.88.8/16"'
-	check "slot not marked good" on '! systemctl is-active -q web888-boot-ok && test "$(fw_printenv -n BOOT_B_LEFT)" != 3'
+	check "slot not marked good" on '! journalctl -b -u web888-boot-ok | grep -q "slot . good"'
+	# (the os release after v0.21.3)
+	if on 'grep -q "keeps its tries" /usr/sbin/web888-boot-ok'; then
+		check "the try this boot took is given back" on 'for i in $(seq 30); do journalctl -b -u web888-boot-ok | grep -q "slot B keeps its tries" && exit 0; sleep 2; done; exit 1'
+	fi
 	check "web888-safe refuses while web888.txt asks" on '! web888-safe leave --no-reboot'
 	# the boot loader's: no slot with tries left (A has none since 3.)
 	on 'fw_setenv BOOT_B_LEFT 0'

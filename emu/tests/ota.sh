@@ -136,7 +136,7 @@ mark() { mark=$("$VM" log | wc -l); }
 since() { "$VM" log | tail -n +$((mark + 1)); }
 wait_since() { # wait_since REGEX SECS
 	for ((i = 0; i < $2 * 2; i++)); do
-		since | grep -Eq -- "$1" && return 0
+		since | grep -E -- "$1" > /dev/null && return 0
 		sleep 0.5
 	done
 	return 1
