@@ -228,10 +228,15 @@ if on 'test -e /usr/lib/systemd/system/chronyd.service' > /dev/null 2>&1; then
 		check "chrony answers on UDP 123" on 'for i in 1 2 3 4 5 6 7 8 9 10; do grep -qE "^ *[0-9]+: [0-9A-F]+:007B " /proc/net/udp /proc/net/udp6 && exit 0; sleep 1; done; exit 1'
 		check "the Clock tab shows it applied" grep -q '"applied":true' < <(api "https://127.0.0.1:$WEB_PORT/api/admin/clock")
 		# an NTP request from the guest's own LAN address (chronyd -Q asks
-		# and sets nothing); answered, not dropped. Its time limit is
+		# and sets nothing); answered, not dropped. chrony has to be
+		# synchronised itself, ~90 s after the boot here: a client takes
+		# no time from it before, and gives up after 8 s. The time limit is
 		# generous and it gets a second try: with another test's VM
 		# beside it the emulator is slower still
-		check "chrony answers an NTP request from the LAN" on 'a=$(ip -4 -o addr show eth0 | sed -n "s/.* inet \([0-9.]*\).*/\1/p" | sed -n 1p); for i in 1 2; do chronyd -Q -f /dev/null -t 45 "pidfile /tmp/q.pid" "server $a iburst maxsamples 3" 2>&1 | grep -q "System clock wrong by" && exit 0; done; exit 1'
+		check "chrony synchronised (needs the Internet)" on 'chronyc waitsync 36 0 0 5'
+		on 'a=$(ip -4 -o addr show eth0 | sed -n "s/.* inet \([0-9.]*\).*/\1/p" | sed -n 1p); for i in 1 2; do echo "asking $a, up $(cut -d. -f1 /proc/uptime) s"; chronyd -Q -f /dev/null -t 45 "pidfile /tmp/q.pid" "server $a iburst maxsamples 3" 2>&1 | tee /tmp/q.log; grep -q "System clock wrong by" /tmp/q.log && break; chronyc -n tracking; chronyc -n serverstats; chronyc -n clients; done' > "$W/ntp.log" 2>&1 || true
+		check "chrony answers an NTP request from the LAN" grep -q "System clock wrong by" "$W/ntp.log"
+		grep -q "System clock wrong by" "$W/ntp.log" || sed 's/^/      /' "$W/ntp.log"
 		check "NTP for the LAN: off" api -f -o /dev/null -d '{"enabled":false}' "https://127.0.0.1:$WEB_PORT/api/admin/clock/serve"
 		check "chrony serves no one again" on 'for i in 1 2 3 4 5 6 7 8 9 10; do grep -qE "^ *[0-9]+: [0-9A-F]+:007B " /proc/net/udp /proc/net/udp6 || exit 0; sleep 1; done; exit 1'
 	fi
