@@ -85,6 +85,18 @@ ssh-keygen -q -t ed25519 -N '' -C ota-test -f "$W/key"
 SSH=(ssh -q -p $SSH_PORT -i "$W/key" -o StrictHostKeyChecking=no
 	-o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 root@127.0.0.1)
 on() { "${SSH[@]}" "$@"; }
+# right after an install the guest is busy and may drop a connection
+# (ssh's own failure: 255): again then; stdin from $1 (or /dev/null)
+on_again() { # on_again STDIN_FILE COMMAND
+	local rc
+	for _ in 1 2 3 4 5; do
+		rc=0
+		on "$2" < "$1" || rc=$?
+		[ $rc = 255 ] || return $rc
+		sleep 5
+	done
+	return 255
+}
 
 boot() { # boot WAIT_REGEX SECS
 	"$VM" start --bootrom --boot-mode sd --sd "$IMG" --mac $MAC --log \
@@ -116,8 +128,9 @@ boot_ok_done() {
 }
 # emu_dt PARTNO: the emulator's device tree into a slot, from the guest
 emu_dt() {
-	on "mkdir -p /run/ota-test && mount /dev/mmcblk0p$1 /run/ota-test &&
-		cat > /run/ota-test/boot/zynq-web888.dtb && umount /run/ota-test" < "$W/emu.dtb"
+	on_again "$W/emu.dtb" "mkdir -p /run/ota-test && { mountpoint -q /run/ota-test ||
+		mount /dev/mmcblk0p$1 /run/ota-test; } &&
+		cat > /run/ota-test/boot/zynq-web888.dtb && umount /run/ota-test"
 }
 # right after an install RAUC may still hold the environment: retry
 env_of() {
@@ -259,10 +272,10 @@ echo "== 4. a bad update: web888d fails on slot A, back to B"
 on "rauc install $URL" > "$W/install4.log" 2>&1 || true
 check "rauc install into A" grep -q 'Installing .* succeeded' "$W/install4.log"
 emu_dt 2 || bad "no emulator DT in slot A"
-on 'mount /dev/mmcblk0p2 /run/ota-test && printf "#!/bin/sh\nexit 1\n" > /run/ota-test/usr/bin/web888d &&
-	umount /run/ota-test' || bad "couldn't break slot A's web888d"
+on_again /dev/null 'mkdir -p /run/ota-test && { mountpoint -q /run/ota-test || mount /dev/mmcblk0p2 /run/ota-test; } &&
+	printf "#!/bin/sh\nexit 1\n" > /run/ota-test/usr/bin/web888d && umount /run/ota-test' || bad "couldn't break slot A's web888d"
 check "slot A first" test "$(env_of BOOT_ORDER)" = "A B"
-on fw_setenv BOOT_A_LEFT 1 || bad "couldn't set A's tries"
+on_again /dev/null 'fw_setenv BOOT_A_LEFT 1' || bad "couldn't set A's tries"
 mark
 on reboot 2> /dev/null || true
 wait_since 'web888: slot A' 600 || bad "U-Boot didn't choose slot A"
