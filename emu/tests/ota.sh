@@ -12,6 +12,9 @@
 #   2. power cut in the middle of an install into slot A: B still boots
 #   3. a bad update: the install into A completes but A doesn't boot
 #      (its kernel removed); U-Boot uses up A's tries and goes back to B
+#   4. another bad update: A boots, but its web888d ends at once; the unit
+#      reboots by itself (web888-boot-ok) until A's tries are used up (one
+#      left here, to save time) and is back on B
 #
 # A slot written by RAUC has the board's device tree; before booting it,
 # the test puts the emulator's changes in (scripts/emu-dtb.sh), from the
@@ -250,6 +253,24 @@ check "slot A failed until out of tries" grep -q 'web888: slot A did not boot' <
 check "slot A not booted" test "$(grep -c 'web888: slot A did not boot' <<< "$log")" -ge 3
 wait_ssh || bad "no SSH back on slot B"
 check "root slot B again" on 'grep -q rauc.slot=B /proc/cmdline'
+check "A has no tries left" test "$(env_of BOOT_A_LEFT)" = 0
+
+echo "== 4. a bad update: web888d fails on slot A, back to B"
+on "rauc install $URL" > "$W/install4.log" 2>&1 || true
+check "rauc install into A" grep -q 'Installing .* succeeded' "$W/install4.log"
+emu_dt 2 || bad "no emulator DT in slot A"
+on 'mount /dev/mmcblk0p2 /run/ota-test && printf "#!/bin/sh\nexit 1\n" > /run/ota-test/usr/bin/web888d &&
+	umount /run/ota-test' || bad "couldn't break slot A's web888d"
+check "slot A first" test "$(env_of BOOT_ORDER)" = "A B"
+on fw_setenv BOOT_A_LEFT 1 || bad "couldn't set A's tries"
+mark
+on reboot 2> /dev/null || true
+wait_since 'web888: slot A' 600 || bad "U-Boot didn't choose slot A"
+wait_since 'login:' 900 || bad "no login prompt on slot A"
+wait_since 'web888: slot B' 900 || bad "slot A didn't reboot by itself"
+wait_ssh || bad "no SSH back on slot B"
+check "root slot B again" on 'grep -q rauc.slot=B /proc/cmdline'
+check "web888d running on B" on 'systemctl is-active web888d'
 check "A has no tries left" test "$(env_of BOOT_A_LEFT)" = 0
 cut_power
 
