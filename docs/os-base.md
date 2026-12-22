@@ -148,7 +148,8 @@ then only needed for what the emulator can't model.
    signed update bundle.
 
 The open driver and the image run on hardware:
-* chain-loaded on the production unit since 2026-10-29 (below);
+* on the production unit: chain-loaded from 2026-10-29 (below), from our
+  SD card image since 2026-12-03;
 * from an SD card on a tester's unit since 2026-10-30 (os v0.2.0).
 
 ## Switching the production unit remotely (evaluated 2026-10-29)
