@@ -163,6 +163,8 @@ report_timing_summary -file [file join $build timing.txt]
 report_timing -setup -max_paths 50 -nworst 1 -sort_by group -file [file join $build timing_paths.txt]
 set wns [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]
 puts "WNS: $wns ns"
+set whs [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -hold]]
+puts "WHS: $whs ns"
 
 # the PS7 initialisation for our own boot loader (U-Boot SPL / FSBL):
 # DDR, MIO and clocks as this design configures the PS
@@ -173,4 +175,4 @@ foreach f [glob -nocomplain [file join $build vivado web888_$variant.gen sources
 set bit [glob [file join $build vivado web888_$variant.runs impl_1 *.bit]]
 file copy -force $bit [file join $build websdr_$variant.bit]
 puts "bitstream: [file join $build websdr_$variant.bit] (BUILD_ID [format 0x%08x $build_id])"
-if {$wns < 0} { puts "WARNING: timing not met" }
+if {$wns < 0 || $whs < 0} { puts "WARNING: timing not met" }

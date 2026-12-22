@@ -63,9 +63,10 @@ jobs:
         run: |
           for v in pfb pfb_vhf; do
             wns=$(sed -n 's/^WNS: \([-0-9.]*\) ns.*/\1/p' fpga/build/$v.log | tail -n 1)
-            echo "$v: WNS $wns ns" | tee -a "$GITHUB_STEP_SUMMARY" wns.txt
-            awk -v w="$wns" 'BEGIN { exit !(w != "" && w + 0 >= 0) }' ||
-              { echo "::error::$v: timing not met (WNS '$wns')"; exit 1; }
+            whs=$(sed -n 's/^WHS: \([-0-9.]*\) ns.*/\1/p' fpga/build/$v.log | tail -n 1)
+            echo "$v: WNS $wns ns, WHS $whs ns" | tee -a "$GITHUB_STEP_SUMMARY" wns.txt
+            awk -v s="$wns" -v h="$whs" 'BEGIN { exit !(s != "" && s + 0 >= 0 && h != "" && h + 0 >= 0) }' ||
+              { echo "::error::$v: timing not met (WNS '$wns', WHS '$whs')"; exit 1; }
           done
       - name: collect
         run: |

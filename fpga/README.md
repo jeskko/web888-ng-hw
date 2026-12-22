@@ -101,7 +101,7 @@ make pfb-ooc      # the channelizer datapath alone, out of context (Vivado)
 ```
 
 CI (`.github/workflows/fpga.yml`): simulation on every change under
-`fpga/`; bitstreams with a timing gate (WNS >= 0, with the guardband) on
+`fpga/`; bitstreams with a timing gate (WNS >= 0, with the guardband, and WHS >= 0) on
 the project's self-hosted Vivado runner for pushes to `main` and manual
 runs, then the channelizer out of context (reported, not gating); tags
 `v*` publish the bitstreams as a release with `SHA256SUMS`, with
