@@ -15,8 +15,16 @@
 #   --boot-mode MODE         the SLCR boot-mode pins: qspi (default), sd,
 #                            nor, jtag (U-Boot picks its environment by it)
 #   --stock-sig              report the stock HF signature 0xAA55020C
-#   --sig 0xHEX              any signature (low nibble = RX channels)
-#   --scene "f:dB[:am[:depth]],..."  RF scene (Hz, dBFS; optional AM)
+#   --sig 0xHEX              any signature (low nibble = RX channels;
+#                            0x0E5D2010 the channelizer, 0x0E5D2110 the VHF
+#                            one, with --scene frequencies as at the antenna)
+#   --bits FILE.bit,...      the FPGA is the build the guest loads: these
+#                            web888-ng-hw bitstreams are recognised
+#   --adc-ppb N              the board's oscillator is that far off
+#   --gps                    a GPS receiver with a fix on the guest's
+#                            ttyPS1, the host's time (scripts/gps.py)
+#   --scene "f:dB[:am[:depth]],..."  RF scene (Hz, dBFS; optional AM; or
+#                            f:dB:pps, down for each UTC second's first 100 ms)
 #   --noise DBFS_HZ          white noise density ("" = none)
 #   --web-port N             host port forwarded to guest 8073 (default 8073)
 #   --ssh-port N             host port forwarded to guest 22 (default 2222)
@@ -77,6 +85,9 @@ while [ $# -gt 0 ]; do
     --dna) DNA=$2; shift 2 ;;
     --stock-sig) SIG=0xAA55020C; shift ;;
     --sig) SIG=$2; shift 2 ;;
+    --bits) BITS=$2; shift 2 ;;
+    --adc-ppb) ADC_PPB=$2; shift 2 ;;
+    --gps) GPS=1; shift ;;
     --scene) SCENE=$2; shift 2 ;;
     --noise) NOISE=$2; NOISE_SET=1; shift 2 ;;
     --web-port) WEB_PORT=$2; shift 2 ;;
@@ -93,7 +104,7 @@ while [ $# -gt 0 ]; do
     --snapshot) SNAPSHOT=,snapshot=on; shift ;;
     --log) LOG=1; shift ;;
     --) shift; EXTRA=("$@"); break ;;
-    -h|--help) sed -n '3,37p' "$0"; exit 0 ;;
+    -h|--help) sed -n '3,/^set /{/^#/p}' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 1 ;;
     esac
 done
@@ -139,6 +150,18 @@ fi
 PL=()
 [ -n "$DNA" ] && PL+=(-global "web888-pl.dna=$DNA")
 [ -n "$SIG" ] && PL+=(-global "web888-pl.signature=$SIG")
+if [ -n "${BITS:-}" ]; then
+    IFS=, read -r -a bits <<< "$BITS"
+    # (commas doubled: -global's own separator is the first "=" only, but
+    # this goes through QEMU's option parser)
+    PL+=(-global "driver=web888-pl,property=bitstreams,value=$("$EMU/scripts/bitsigs.py" "${bits[@]}" | sed 's/,/,,/g')")
+fi
+[ -n "${ADC_PPB:-}" ] && PL+=(-global "web888-pl.adc-ppb=$ADC_PPB")
+if [ "${GPS:-0}" = 1 ]; then
+    sock=$(mktemp -u "${TMPDIR:-/tmp}/web888-gps.XXXXXX")
+    "$EMU/scripts/gps.py" "$sock" < /dev/null > /dev/null 2>&1 &
+    PL+=(-serial "unix:$sock,server=on,wait=off")
+fi
 [ -n "$SCENE" ] && PL+=(-global "web888-pl.scene=$SCENE")
 [ "$NOISE_SET" = 1 ] && PL+=(-global "web888-pl.noise=$NOISE")
 if [ "$LOG" = 1 ]; then

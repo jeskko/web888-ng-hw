@@ -49,7 +49,9 @@ struct Web888Si5351State {
     uint8_t regs[256];
     uint8_t ptr;
     bool first;
+    bool written;       /* registers, in this transfer */
     bool log;
+    Clock *clk0;        /* the ADC clock */
 };
 
 #endif

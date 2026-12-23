@@ -8,6 +8,7 @@
  *   CFG  @ 0x40000000  read/write, byte/halfword/unaligned access
  *   STS  @ 0x41000000  read only
  *   PPS  @ 0x42000000  read pops the PPS period FIFO
+ *   EV   @ 0x43000000  write only: the channelizer's mask, tuner and jobs
  *
  * Instead of an ADC and DDC chain the model synthesises the samples a
  * channel would produce for a configurable scene of real tones (and white
@@ -22,6 +23,14 @@
  *
  * Mixing is x * exp(-j w n): a tone at f_nco + d appears at +d.
  *
+ * The channelizer build (signature bits [7:4] = 1) has other outputs:
+ * web888_pfb.c.inc. Which build it is comes from the signature property,
+ * or, with the bitstreams property, from what the guest loads through the
+ * PS's configuration port, as on the board.
+ *
+ * Time is counted in ADC clocks: the rate is the Si5351's CLK0 as the
+ * guest programmed it (its crystal adc-ppb off), or adc-hz until it has.
+ *
  * Copyright (c) 2026 web888-ng contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -34,6 +43,7 @@
 #include "qapi/error.h"
 #include "hw/core/irq.h"
 #include "hw/core/sysbus.h"
+#include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
@@ -45,6 +55,9 @@
 #define BURST 128
 #define MASK48 ((1ULL << 48) - 1)
 #define TWO48 281474976710656.0
+#define TWO64 18446744073709551616.0
+#define SIG_OPEN 0x0E5D             /* signature [31:16] */
+#define SIG_PFB(sig) (((sig) >> 4) & 0xf)
 #define RX_SINE_FS 536870912.0      /* 2^29 */
 #define WF_SINE_FS 16384.0          /* 2^14 */
 #define WF_ONESHOT_SAMPLES 8192
@@ -95,6 +108,21 @@ static uint64_t cfg_get(Web888PLState *s, unsigned off, unsigned size)
         }
     }
     return v;
+}
+
+/* The ADC clock at virtual time `now` (a rate change starts a new base). */
+static uint64_t clk_at(const Web888PLState *s, int64_t now)
+{
+    long double t = now - s->clk_t0_ns;
+
+    return s->clk_base + (t > 0 ? (uint64_t)(t * s->fs * 1e-9L) : 0);
+}
+
+/* and when it gets to `clk` (just after) */
+static int64_t clk_when(const Web888PLState *s, uint64_t clk)
+{
+    return s->clk_t0_ns +
+           (int64_t)((clk - s->clk_base) * 1e9L / s->fs) + 1;
 }
 
 static uint64_t rng_next(Web888PLState *s)
@@ -175,10 +203,10 @@ static void put32(uint8_t *p, uint32_t v)
 
 /* ------------------------------------------------------------- channels */
 
-static void chan_build(Web888PLState *s, Web888Chan *c, double fs_out,
-                       bool is_rx, unsigned decim)
+static void chan_build(Web888PLState *s, Web888Chan *c, bool is_rx,
+                       unsigned decim)
 {
-    double fs = s->fs;
+    double fs = s->fs, fs_out = fs / decim;
     double f_nco = (double)(c->word & MASK48) / TWO48 * fs;
     double full = is_rx ? RX_SINE_FS : WF_SINE_FS;
 
@@ -201,6 +229,7 @@ static void chan_build(Web888PLState *s, Web888Chan *c, double fs_out,
                          s->gain;
             double w = 2.0 * M_PI * d / fs_out;
             Web888Line *l = &c->lines[c->nlines++];
+            l->keyed = s->tones[t].keyed;
             l->pr = amp;
             l->pi = 0;
             l->rr = cos(w);
@@ -210,13 +239,16 @@ static void chan_build(Web888PLState *s, Web888Chan *c, double fs_out,
     }
 }
 
-static inline void chan_step(Web888Chan *c, double *re, double *im)
+/* The next sample; key: the keyed tones' level in it. */
+static inline void chan_step(Web888Chan *c, double key, double *re,
+                             double *im)
 {
     double zr = 0, zi = 0;
     for (int i = 0; i < c->nlines; i++) {
         Web888Line *l = &c->lines[i];
-        zr += l->pr;
-        zi += l->pi;
+        double g = l->keyed ? key : 1;
+        zr += g * l->pr;
+        zi += g * l->pi;
         double nr = l->pr * l->rr - l->pi * l->ri;
         double ni = l->pr * l->ri + l->pi * l->rr;
         l->pr = nr;
@@ -246,15 +278,15 @@ static double noise_sigma(Web888PLState *s, double fs_out, double full)
     return sqrt(pow(10.0, s->noise_dbfs_hz / 10.0) * fs_out / 2.0) * full;
 }
 
-static double rx_rate(Web888PLState *s)
+static uint32_t rx_decim(const Web888PLState *s)
 {
-    return s->fs / (256.0 * s->r2);
+    return 256 * s->r2;
 }
 
 static void rx_rebuild(Web888PLState *s, int ch)
 {
     s->rxch[ch].word = cfg_get(s, CFG_RX_NCO + 8 * ch, 8) & MASK48;
-    chan_build(s, &s->rxch[ch], rx_rate(s), true, 0);
+    chan_build(s, &s->rxch[ch], true, rx_decim(s));
 }
 
 static void wf_rebuild(Web888PLState *s, int n)
@@ -265,11 +297,19 @@ static void wf_rebuild(Web888PLState *s, int n)
     }
     s->wf_decim[n] = d;
     s->wfch[n].word = cfg_get(s, wf_nco_off[n], 8) & MASK48;
-    chan_build(s, &s->wfch[n], s->fs / d, false, d);
+    chan_build(s, &s->wfch[n], false, d);
 }
+
+static void pfb_rebuild(Web888PLState *s);
+static void pl_update(Web888PLState *s);
 
 static void rebuild_all(Web888PLState *s)
 {
+    if (s->pfb.on) {
+        s->pfb.sigma = noise_sigma(s, s->fs / 2048, 1);
+        pfb_rebuild(s);
+        return;
+    }
     for (int ch = 0; ch < s->nrx; ch++) {
         rx_rebuild(s, ch);
     }
@@ -281,7 +321,7 @@ static void rebuild_all(Web888PLState *s)
 /* -------------------------------------------------------------- streams */
 
 static void stream_start(Web888Stream *st, uint32_t addr, uint32_t len_m1,
-                         double fs_out, uint64_t limit)
+                         uint64_t clk, uint32_t decim, uint64_t limit)
 {
     st->run = true;
     st->addr = addr & ~(BURST - 1);
@@ -291,8 +331,8 @@ static void stream_start(Web888Stream *st, uint32_t addr, uint32_t len_m1,
     st->samples = 0;
     st->limit = limit;
     st->oneshot = limit != 0;
-    st->t0_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    st->fs_out = fs_out;
+    st->t0 = clk;
+    st->decim = decim;
     st->frames = 0;
     st->drops = 0;
     st->bursts = 0;
@@ -310,7 +350,28 @@ static uint32_t stream_put(Web888Stream *st, const uint8_t *buf, size_t len)
     uint32_t done = 0;
 
     while (len) {
-        size_t n = MIN(len, BURST - st->carry_len);
+        size_t n;
+
+        if (!st->carry_len && len >= BURST) {
+            /* whole bursts, up to the ring's end, as they lie */
+            uint32_t k = MIN(len / BURST, st->nbursts - st->ptr);
+
+            n = (size_t)k * BURST;
+            if (address_space_write(&address_space_memory,
+                                    st->addr + (hwaddr)st->ptr * BURST,
+                                    MEMTXATTRS_UNSPECIFIED, buf, n)
+                != MEMTX_OK) {
+                st->bresp_err = true;
+            }
+            st->ptr = (st->ptr + k) % st->nbursts;
+            st->bursts += k;
+            st->bytes += n;
+            done += k;
+            buf += n;
+            len -= n;
+            continue;
+        }
+        n = MIN(len, BURST - st->carry_len);
         memcpy(st->carry + st->carry_len, buf, n);
         st->carry_len += n;
         buf += n;
@@ -333,11 +394,10 @@ static uint32_t stream_put(Web888Stream *st, const uint8_t *buf, size_t len)
     return done;
 }
 
-/* Samples due on a stream at time `now` (bounded). */
-static uint64_t stream_due(Web888Stream *st, int64_t now, uint64_t max)
+/* Samples due on a stream at ADC clock `clk` (bounded). */
+static uint64_t stream_due(Web888Stream *st, uint64_t clk, uint64_t max)
 {
-    double t = (now - st->t0_ns) * 1e-9;
-    uint64_t due = t > 0 ? (uint64_t)(t * st->fs_out) : 0;
+    uint64_t due = (clk - st->t0) / st->decim;
     uint64_t n;
 
     if (st->limit && due > st->limit) {
@@ -356,13 +416,21 @@ static uint64_t stream_due(Web888Stream *st, int64_t now, uint64_t max)
 
 #define CHUNK_FRAMES 256
 
-static void rx_produce(Web888PLState *s, int64_t now)
+#include "web888_pfb.c.inc"
+
+/* The RX chain's group delay: its CICs' (ADC clocks). */
+static double rx_delay(const Web888PLState *s)
+{
+    return 3 * 255 / 2.0 + 5 * (s->r2 - 1) / 2.0 * 256;
+}
+
+static void rx_produce(Web888PLState *s)
 {
     Web888Stream *st = &s->rx;
     unsigned fb = 8 * s->nrx;
     uint64_t ring_frames = (uint64_t)st->nbursts * BURST / fb;
-    uint64_t n = stream_due(st, now, ring_frames);
-    double sigma = noise_sigma(s, st->fs_out, RX_SINE_FS);
+    uint64_t n = stream_due(st, s->clk, ring_frames);
+    double sigma = noise_sigma(s, s->fs / st->decim, RX_SINE_FS);
     uint8_t buf[CHUNK_FRAMES * 8 * WEB888_MAX_RX];
     uint32_t bursts = 0;
 
@@ -370,9 +438,14 @@ static void rx_produce(Web888PLState *s, int64_t now)
         unsigned k = MIN(n, CHUNK_FRAMES);
         uint8_t *p = buf;
         for (unsigned f = 0; f < k; f++) {
+            double key = 1;
+            if (s->has_keyed) {
+                key = key_level(s, st->t0 + (double)st->samples * st->decim -
+                                rx_delay(s), 2 * st->decim);
+            }
             for (int ch = 0; ch < s->nrx; ch++) {
                 double re, im;
-                chan_step(&s->rxch[ch], &re, &im);
+                chan_step(&s->rxch[ch], key, &re, &im);
                 if (sigma > 0) {
                     double a, b;
                     rng_gauss2(s, &a, &b);
@@ -399,30 +472,31 @@ static void rx_produce(Web888PLState *s, int64_t now)
     }
 }
 
-static void wf_produce(Web888PLState *s, int w, int64_t now)
+static void wf_produce(Web888PLState *s, int w)
 {
     Web888Stream *st = &s->wf[w];
     Web888Chan *c = &s->wfch[w];
     uint64_t max = (uint64_t)st->nbursts * BURST / 4;
     uint64_t n;
-    double sigma = noise_sigma(s, st->fs_out, WF_SINE_FS);
+    double fs_out = s->fs / st->decim;
+    double sigma = noise_sigma(s, fs_out, WF_SINE_FS);
     uint8_t buf[4 * 1024];
     uint32_t bursts = 0;
 
-    if (!st->oneshot && s->wf_cont_max && st->fs_out > s->wf_cont_max) {
+    if (!st->oneshot && s->wf_cont_max && fs_out > s->wf_cont_max) {
         /*
          * Continuous streaming faster than the HP port / CPU could take:
          * only deliver at the capped rate and flag an overflow.
          */
         max = MIN(max, (uint64_t)(s->wf_cont_max * (s->tick_us * 1e-6)) + 1);
     }
-    n = stream_due(st, now, max);
+    n = stream_due(st, s->clk, max);
     while (n) {
         unsigned k = MIN(n, sizeof(buf) / 4);
         uint8_t *p = buf;
         for (unsigned i = 0; i < k; i++) {
             double re, im;
-            chan_step(c, &re, &im);
+            chan_step(c, 1, &re, &im);
             if (sigma > 0) {
                 double a, b;
                 rng_gauss2(s, &a, &b);
@@ -459,6 +533,69 @@ static void pps_push(Web888PLState *s, uint32_t v)
     s->pps_last = v;
 }
 
+/* Host UTC less the virtual clock (gettimeofday between two readings of
+ * the virtual clock: the closest of a few). */
+static int64_t utc_offset_ns(void)
+{
+    int64_t best = INT64_MAX, off = 0;
+
+    for (int i = 0; i < 5; i++) {
+        int64_t a = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        int64_t u = qemu_clock_get_ns(QEMU_CLOCK_HOST);
+        int64_t b = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        if (b - a < best) {
+            best = b - a;
+            off = u - (a + b) / 2;
+        }
+    }
+    return off;
+}
+
+/* The next edge after `now`: on the host's UTC second. */
+static void pps_align(Web888PLState *s, int64_t now)
+{
+    int64_t utc;
+
+    s->pps_offset_ns = utc_offset_ns();
+    utc = now + s->pps_offset_ns;
+    s->pps_next_ns = now + NANOSECONDS_PER_SECOND -
+                     utc % NANOSECONDS_PER_SECOND;
+}
+
+/* What the core latches at an edge at ADC clock `clk`. */
+static void pps_stamp(Web888PLState *s, uint64_t clk)
+{
+    Web888Pfb *p = &s->pfb;
+    uint64_t f = 0, ph = 0;
+
+    s->stamp.seq++;
+    s->stamp.sample = clk - s->count0;
+    if (s->rx.run) {
+        if (p->on) {
+            uint64_t step = (uint64_t)p->dec * PFB_D;
+            uint64_t q = tune_frames_at(p, clk);
+
+            /* (moved last at the q-th output: its clock) */
+            f = q - p->tune_first;
+            ph = f ? clk - p->clk0 - (q * step - PFB_D + PFB_LATENCY +
+                                      TUNE_LATENCY) : clk - p->rx_on;
+        } else {
+            f = (clk - s->rx.t0) / s->rx.decim;
+            ph = (clk - s->rx.t0) % s->rx.decim;
+        }
+        f -= s->rx.drops;
+    }
+    s->stamp.frames[0] = f;
+    s->stamp.phase[0] = ph;
+    if (p->on) {
+        uint64_t c = clk - p->clk0;
+
+        s->stamp.frames[1] = pfb_frames_at(p, clk);
+        s->stamp.phase[1] = c < PFB_LATENCY ? c : (c - PFB_LATENCY) % PFB_D;
+    }
+}
+
 static void pps_update(Web888PLState *s, int64_t now)
 {
     if (!s->pps_present) {
@@ -470,17 +607,28 @@ static void pps_update(Web888PLState *s, int64_t now)
     }
     while (now >= s->pps_next_ns) {
         /* rising PPS edge */
+        uint64_t clk = clk_at(s, s->pps_next_ns);
+
+        s->pps_clk[s->pps_clk_i++ % WEB888_PPS_CLKS] = clk;
         s->pps_level = true;
         s->pps_low_ns = s->pps_next_ns + 100 * SCALE_MS;
         qemu_set_irq(s->pps_out, 1);
         qemu_irq_pulse(s->irq[3]);
         if (s->pps_en) {
             if (s->pps_armed) {
-                pps_push(s, (uint32_t)llround(s->fs));
+                pps_push(s, clk - s->pps_edge);
             }
             s->pps_armed = true;
+            pps_stamp(s, clk);
         }
+        s->pps_edge = clk;
         s->pps_next_ns += NANOSECONDS_PER_SECOND;
+        /* the two clocks run alike; a step of the host's, or a stopped VM,
+         * moves the edges */
+        if (s->pps_utc &&
+            llabs(utc_offset_ns() - s->pps_offset_ns) > 200 * SCALE_US) {
+            pps_align(s, now);
+        }
     }
 }
 
@@ -490,15 +638,21 @@ static void pl_update(Web888PLState *s)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
+    /* (first: the edges key the tones) */
+    pps_update(s, now);
+    s->clk = clk_at(s, now);
+    if (s->pfb.on) {
+        pfb_update(s, s->clk);
+        return;
+    }
     if (s->rx.run) {
-        rx_produce(s, now);
+        rx_produce(s);
     }
     for (int w = 0; w < WEB888_NWF; w++) {
         if (s->wf[w].run) {
-            wf_produce(s, w, now);
+            wf_produce(s, w);
         }
     }
-    pps_update(s, now);
 }
 
 static void pl_schedule(Web888PLState *s)
@@ -510,8 +664,7 @@ static void pl_schedule(Web888PLState *s)
         Web888Stream *st = &s->wf[w];
         if (st->run && st->oneshot) {
             /* wake up right when the one-shot block is complete */
-            int64_t end = st->t0_ns + (int64_t)(st->limit / st->fs_out * 1e9)
-                          + 1000;
+            int64_t end = clk_when(s, st->t0 + st->limit * st->decim) + 1000;
             if (end > now && end < next) {
                 next = end;
             }
@@ -529,6 +682,11 @@ static void pl_schedule(Web888PLState *s)
 static void pl_tick(void *opaque)
 {
     Web888PLState *s = opaque;
+
+    if (s->pps_next_ns == INT64_MAX) {
+        /* the virtual clock runs from here (it stood still at reset) */
+        pps_align(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
     pl_update(s);
     pl_schedule(s);
 }
@@ -545,20 +703,24 @@ static void ctrl_changed(Web888PLState *s, uint16_t old, uint16_t ctrl)
     if (rise & CTRL_RX) {
         uint16_t r2 = cfg_get(s, CFG_R2, 2);
         s->r2 = r2 ? MIN(r2, 63) : 1;
-        stream_start(&s->rx, cfg_get(s, CFG_RX_ADDR, 4),
-                     cfg_get(s, CFG_RX_LEN, 2), rx_rate(s), 0);
+        if (s->pfb.on) {
+            tune_start(s);
+        } else {
+            stream_start(&s->rx, cfg_get(s, CFG_RX_ADDR, 4),
+                         cfg_get(s, CFG_RX_LEN, 2), s->clk, rx_decim(s), 0);
+        }
         /* test hook: start STS 0x38 near its wrap */
         s->rx.bursts = s->rx_bursts_start;
-        for (int ch = 0; ch < s->nrx; ch++) {
+        for (int ch = 0; ch < s->nrx && !s->pfb.on; ch++) {
             rx_rebuild(s, ch);
         }
         if (s->log_regs) {
             qemu_log("web888-pl: RX start ring 0x%08x bursts %u r2 %u "
                      "(%.1f S/s, %d ch)\n", s->rx.addr, s->rx.nbursts,
-                     s->r2, s->rx.fs_out, s->nrx);
+                     s->r2, s->fs / s->rx.decim, s->nrx);
         }
     }
-    for (int w = 0; w < WEB888_NWF; w++) {
+    for (int w = 0; w < WEB888_NWF && !s->pfb.on; w++) {
         uint16_t bit = w ? CTRL_WF1 : CTRL_WF0;
         if (fall & bit) {
             s->wf[w].run = false;
@@ -569,7 +731,7 @@ static void ctrl_changed(Web888PLState *s, uint16_t old, uint16_t ctrl)
             wf_rebuild(s, w);
             stream_start(&s->wf[w], cfg_get(s, wf_addr_off[w], 4),
                          cfg_get(s, wf_len_off[w], 2),
-                         s->fs / s->wf_decim[w],
+                         s->clk, s->wf_decim[w],
                          cont ? 0 : WF_ONESHOT_SAMPLES);
             if (s->log_regs) {
                 qemu_log("web888-pl: WF%d start ring 0x%08x decim %u %s\n",
@@ -581,6 +743,7 @@ static void ctrl_changed(Web888PLState *s, uint16_t old, uint16_t ctrl)
     if (fall & CTRL_PPS) {
         s->pps_en = false;
         s->pps_armed = false;
+        memset(&s->stamp, 0, sizeof(s->stamp));
     }
     if (rise & CTRL_PPS) {
         s->pps_en = true;
@@ -603,6 +766,7 @@ static void cfg_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
     Web888PLState *s = opaque;
     uint16_t old = cfg_get(s, CFG_CTRL, 2);
+    uint16_t pold = cfg_get(s, CFG_PFB_CTRL, 2);
 
     if (s->log_regs) {
         qemu_log("web888-pl: cfg[0x%02x] <- 0x%" PRIx64 " (%u)\n",
@@ -612,14 +776,25 @@ static void cfg_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         return;
     }
     /* stage the write: let due samples finish with the old parameters */
-    if (s->rx.run || s->wf[0].run || s->wf[1].run) {
-        pl_update(s);
-    }
+    pl_update(s);
     for (unsigned i = 0; i < size && addr + i < WEB888_CFG_BYTES; i++) {
         s->cfg[addr + i] = val >> (8 * i);
     }
 
     hwaddr end = addr + size;
+    if (addr < CFG_CTRL + 2) {
+        uint16_t ctrl = cfg_get(s, CFG_CTRL, 2);
+        if (ctrl != old) {
+            ctrl_changed(s, old, ctrl);
+        }
+    }
+    if (s->pfb.on) {
+        uint16_t ctrl = cfg_get(s, CFG_PFB_CTRL, 2);
+        if (ctrl != pold) {
+            pfb_ctrl_changed(s, pold, ctrl);
+        }
+        return;
+    }
     /* RX NCO words: retune on the fly */
     for (int ch = 0; ch < s->nrx; ch++) {
         hwaddr o = CFG_RX_NCO + 8 * ch;
@@ -634,27 +809,19 @@ static void cfg_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
             wf_rebuild(s, w);
             if (s->wf[w].run && s->wf_decim[w] != d_old) {
                 /* new rate: restart the timebase, keep the ring position */
-                s->wf[w].fs_out = s->fs / s->wf_decim[w];
-                s->wf[w].t0_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+                s->wf[w].decim = s->wf_decim[w];
+                s->wf[w].t0 = s->clk;
                 s->wf[w].samples = 0;
             }
-        }
-    }
-    if (addr < CFG_CTRL + 2) {
-        uint16_t ctrl = cfg_get(s, CFG_CTRL, 2);
-        if (ctrl != old) {
-            ctrl_changed(s, old, ctrl);
         }
     }
 }
 
 static uint32_t sts_word(Web888PLState *s, unsigned w)
 {
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-
     switch (w) {
     case 0x00 / 4:
-        return s->signature;
+        return s->sig;
     case 0x04 / 4:
         return (s->rx.ptr & 0xffff) | (s->wf[0].ptr & 0xffff) << 16;
     case 0x08 / 4:
@@ -682,7 +849,7 @@ static uint32_t sts_word(Web888PLState *s, unsigned w)
         f |= s->rx.run ? 1 << 10 : 0;
         f |= s->wf[0].run ? 1 << 11 : 0;
         f |= s->wf[1].run ? 1 << 12 : 0;
-        return f;
+        return f | (uint32_t)s->unlocks << 16;
     }
     case 0x24 / 4: {
         double a = 0;
@@ -694,7 +861,8 @@ static uint32_t sts_word(Web888PLState *s, unsigned w)
     }
     case 0x28 / 4:
     case 0x2C / 4: {
-        uint64_t c = (uint64_t)((now - s->boot_ns) * 1e-9 * s->fs);
+        uint64_t c = clk_at(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) -
+                     s->count0;
         return w == 0x28 / 4 ? (uint32_t)c : (uint32_t)(c >> 32);
     }
     case 0x30 / 4:
@@ -705,8 +873,20 @@ static uint32_t sts_word(Web888PLState *s, unsigned w)
         return s->rx.bursts;
     case 0x3C / 4:
         return (s->wf[0].bursts & 0xffff) | (s->wf[1].bursts & 0xffff) << 16;
+    case 0x5C / 4:
+        return s->stamp.seq;
+    case 0x60 / 4:
+        return s->stamp.sample;
+    case 0x64 / 4:
+        return s->stamp.sample >> 32;
+    case 0x68 / 4:
+    case 0x70 / 4:
+        return s->stamp.frames[w / 2 - 0x68 / 8];
+    case 0x6C / 4:
+    case 0x74 / 4:
+        return s->stamp.phase[w / 2 - 0x68 / 8];
     default:
-        return 0;
+        return s->pfb.on && w >= 0x40 / 4 ? pfb_sts(s, 4 * w) : 0;
     }
 }
 
@@ -715,8 +895,8 @@ static uint64_t sts_read(void *opaque, hwaddr addr, unsigned size)
     Web888PLState *s = opaque;
     uint64_t v = 0;
 
-    if (addr >= 0x04 && addr < 0x0C) {
-        /* pointer poll: bring the rings up to date first */
+    if ((addr >= 0x04 && addr < 0x0C) || (addr >= 0x40 && addr < 0x60)) {
+        /* pointer poll: bring the rings (and the stamp) up to date first */
         pl_update(s);
     }
     for (unsigned i = 0; i < size; i++) {
@@ -777,6 +957,146 @@ static const MemoryRegionOps pps_ops = {
     .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+/* ------------------------------------------- the ADC clock, bitstreams */
+
+/* The tones' phase steps at this ADC rate, their phases kept. */
+static void tones_rate(Web888PLState *s)
+{
+    for (int t = 0; t < s->ntones; t++) {
+        Web888Tone *tn = &s->tones[t];
+        uint64_t old = tn->w;
+
+        tn->w = from_turns(tn->f_hz / s->fs);
+        tn->ph += (old - tn->w) * (s->clk - s->pfb.clk0);
+    }
+}
+
+static void adc_rate(Web888PLState *s, double hz)
+{
+    double was = s->fs;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (hz == was) {
+        return;
+    }
+    pl_update(s);
+    s->clk_base = s->clk = clk_at(s, now);
+    s->clk_t0_ns = now;
+    s->fs = hz;
+    if (fabs(hz / was - 1) > 1e-3) {
+        /* the core's PLL lost it and locked again */
+        s->unlocks += s->unlocks < 0xffff;
+        s->count0 = s->clk;
+    }
+    if (s->log_regs) {
+        qemu_log("web888-pl: ADC clock %.3f Hz\n", hz);
+    }
+    tones_rate(s);
+    if (s->pfb.on) {
+        rebuild_all(s);
+        return;
+    }
+    for (int ch = 0; ch < s->nrx; ch++) {
+        Web888Chan old = s->rxch[ch];
+
+        rx_rebuild(s, ch);
+        /* a trim moves the frequencies, not the phases */
+        for (int i = 0; i < old.nlines && i < s->rxch[ch].nlines; i++) {
+            s->rxch[ch].lines[i].pr = old.lines[i].pr;
+            s->rxch[ch].lines[i].pi = old.lines[i].pi;
+        }
+    }
+    for (int n = 0; n < WEB888_NWF; n++) {
+        wf_rebuild(s, n);
+    }
+}
+
+static void adc_in_changed(void *opaque, ClockEvent event)
+{
+    Web888PLState *s = opaque;
+    uint64_t period = clock_get(s->adc_in);
+
+    if (period) {
+        /* the period's unit is 2^-32 ns: 0.03 ppb of 122.88 MHz */
+        adc_rate(s, 1e9 * 4294967296.0 / period * (1.0 + s->adc_ppb * 1e-9));
+    }
+}
+
+/* A bitstream starts up: registers and streams as after power-on. */
+static void pl_configure(Web888PLState *s, uint32_t sig)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    s->sig = sig;
+    s->nrx = sig & 0xf;
+    memset(s->cfg, 0, sizeof(s->cfg));
+    memset(&s->rx, 0, sizeof(s->rx));
+    memset(s->wf, 0, sizeof(s->wf));
+    memset(&s->stamp, 0, sizeof(s->stamp));
+    s->r2 = 40;
+    s->pps_en = false;
+    s->pps_armed = false;
+    s->pps_count = 0;
+    s->pps_head = 0;
+    s->pps_last = 0;
+    s->unlocks = 0;
+    s->clk = clk_at(s, now);
+    s->count0 = s->clk;
+    for (int t = 0; t < s->ntones; t++) {
+        s->tones[t].ph = 0;
+    }
+    pfb_reset(s, s->clk);
+    tones_rate(s);
+    rebuild_all(s);
+}
+
+/* The configuration port's data (web888.c, from the devcfg model). */
+void web888_pl_bits(void *opaque, uint32_t addr, uint32_t len, bool last)
+{
+    Web888PLState *s = opaque;
+    g_auto(GStrv) list = NULL;
+    const char *sum;
+    uint8_t buf[4096];
+
+    if (!s->bitstreams || !*s->bitstreams) {
+        return;
+    }
+    if (!s->bits) {
+        s->bits = g_checksum_new(G_CHECKSUM_SHA256);
+    }
+    while (len) {
+        uint32_t n = MIN(len, sizeof(buf));
+
+        address_space_read(&address_space_memory, addr,
+                           MEMTXATTRS_UNSPECIFIED, buf, n);
+        g_checksum_update(s->bits, buf, n);
+        addr += n;
+        len -= n;
+    }
+    if (!last) {
+        return;
+    }
+    sum = g_checksum_get_string(s->bits);
+    list = g_strsplit(s->bitstreams, ",", -1);
+    for (int i = 0; list[i]; i++) {
+        g_auto(GStrv) f = g_strsplit(list[i], "=", 2);
+
+        if (f[0] && f[1] && !g_ascii_strcasecmp(f[0], sum)) {
+            pl_configure(s, strtoul(f[1], NULL, 0));
+            qemu_log("web888-pl: bitstream %.12s: signature 0x%08x\n", sum,
+                     s->sig);
+            sum = NULL;
+            break;
+        }
+    }
+    if (sum) {
+        qemu_log("web888-pl: unknown bitstream %s: still 0x%08x\n", sum,
+                 s->sig);
+    }
+    g_checksum_free(s->bits);
+    s->bits = NULL;
+}
+
 /* ---------------------------------------------------------- GPIO inputs */
 
 static void gpio_in(void *opaque, int n, int level)
@@ -826,21 +1146,24 @@ static void parse_scene(Web888PLState *s, Error **errp)
         }
         g_auto(GStrv) f = g_strsplit(it, ":", -1);
         int nf = g_strv_length(f);
+        bool keyed = nf == 3 && !strcmp(f[2], "pps");
         if (nf < 2 || nf > 4) {
             error_setg(errp, "web888-pl: bad scene item '%s' "
-                       "(want freq:dBFS[:am_hz[:depth]])", it);
+                       "(want freq:dBFS[:am_hz[:depth]] or freq:dBFS:pps)",
+                       it);
             return;
         }
         double fc = g_ascii_strtod(f[0], NULL);
         double db = g_ascii_strtod(f[1], NULL);
-        int need = nf >= 3 ? 3 : 1;
+        int need = nf >= 3 && !keyed ? 3 : 1;
         if (s->ntones + need > WEB888_MAX_TONES) {
             error_setg(errp, "web888-pl: too many tones (max %d)",
                        WEB888_MAX_TONES);
             return;
         }
-        s->tones[s->ntones++] = (Web888Tone){ fc, db };
-        if (nf >= 3) {
+        s->tones[s->ntones++] = (Web888Tone){ fc, db, keyed };
+        s->has_keyed |= keyed;
+        if (need == 3) {
             /* AM: carrier plus two sidebands at depth/2 each */
             double fm = g_ascii_strtod(f[2], NULL);
             double depth = nf == 4 ? g_ascii_strtod(f[3], NULL) : 0.5;
@@ -857,7 +1180,8 @@ static void web888_pl_realize(DeviceState *dev, Error **errp)
     Error *err = NULL;
 
     s->nrx = s->signature & 0xf;
-    if (s->nrx < 1 || s->nrx > WEB888_MAX_RX) {
+    if (SIG_PFB(s->signature) != 1 &&
+        (s->nrx < 1 || s->nrx > WEB888_MAX_RX)) {
         error_setg(errp, "web888-pl: signature 0x%08x: RX channel count %d "
                    "not in 1..%d", s->signature, s->nrx, WEB888_MAX_RX);
         return;
@@ -886,6 +1210,7 @@ static void web888_pl_realize(DeviceState *dev, Error **errp)
         s->noise_dbfs_hz = g_ascii_strtod(s->noise, NULL);
     }
     s->rng = s->seed ? s->seed : 1;
+    pfb_tables(s);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, pl_tick, s);
 }
 
@@ -894,21 +1219,19 @@ static void web888_pl_reset_hold(Object *obj, ResetType type)
     Web888PLState *s = WEB888_PL(obj);
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    memset(s->cfg, 0, sizeof(s->cfg));
-    memset(&s->rx, 0, sizeof(s->rx));
-    memset(s->wf, 0, sizeof(s->wf));
-    s->r2 = 40;
     s->gain = 1.0;
-    s->pps_en = false;
-    s->pps_armed = false;
-    s->pps_count = 0;
-    s->pps_head = 0;
-    s->pps_last = 0;
-    s->pps_level = false;
-    s->pps_next_ns = now + NANOSECONDS_PER_SECOND;
-    s->boot_ns = now;
     s->att_bits = 0;
-    rebuild_all(s);
+    s->fs = s->adc_hz * (1.0 + s->adc_ppb * 1e-9);
+    s->clk_base = 0;
+    s->clk_t0_ns = now;
+    s->pps_level = false;
+    memset(s->pps_clk, 0, sizeof(s->pps_clk));
+    if (s->pps_utc) {
+        s->pps_next_ns = INT64_MAX;     /* pl_tick */
+    } else {
+        s->pps_next_ns = now + NANOSECONDS_PER_SECOND;
+    }
+    pl_configure(s, s->signature);
     if (s->timer) {
         pl_schedule(s);
     }
@@ -927,7 +1250,12 @@ static void web888_pl_init(Object *obj)
                           WEB888_WIN_SIZE);
     sysbus_init_mmio(sbd, &s->cfg_mr);
     sysbus_init_mmio(sbd, &s->sts_mr);
+    memory_region_init_io(&s->ev_mr, obj, &ev_ops, s, "web888.ev",
+                          WEB888_WIN_SIZE);
     sysbus_init_mmio(sbd, &s->pps_mr);
+    sysbus_init_mmio(sbd, &s->ev_mr);
+    s->adc_in = qdev_init_clock_in(DEVICE(obj), "adc", adc_in_changed, s,
+                                   ClockUpdate);
     for (int i = 0; i < 4; i++) {
         sysbus_init_irq(sbd, &s->irq[i]);
     }
@@ -945,6 +1273,8 @@ static const Property web888_pl_props[] = {
     DEFINE_PROP_STRING("noise", Web888PLState, noise),
     DEFINE_PROP_UINT32("tick-us", Web888PLState, tick_us, 2000),
     DEFINE_PROP_BOOL("pps", Web888PLState, pps_present, true),
+    DEFINE_PROP_BOOL("pps-utc", Web888PLState, pps_utc, true),
+    DEFINE_PROP_STRING("bitstreams", Web888PLState, bitstreams),
     DEFINE_PROP_UINT32("wf-cont-max", Web888PLState, wf_cont_max, 4000000),
     DEFINE_PROP_UINT32("rx-bursts-start", Web888PLState, rx_bursts_start, 0),
     DEFINE_PROP_UINT64("seed", Web888PLState, seed, 1),

@@ -1,7 +1,7 @@
 /*
  * Cadence I2C controller (Xilinx Zynq-7000 PS I2C, "cdns,i2c-r1p10"),
- * master mode only, plus a register-file stub of an Si5351 clock
- * generator (enough for software that programs it over /dev/i2c-N).
+ * master mode only, plus an Si5351 clock generator: a register file, and
+ * CLK0's rate from it as a QEMU clock ("clk0", the ADC clock).
  *
  * Transfers complete instantly (no bus timing). The FIFO, transfer-size
  * register, HOLD (repeated start) and interrupt semantics follow UG585
@@ -17,10 +17,13 @@
 #include "qemu/module.h"
 #include "hw/core/irq.h"
 #include "hw/core/sysbus.h"
+#include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "hw/i2c/i2c.h"
 #include "hw/i2c/cadence_i2c.h"
+
+#include <math.h>
 
 #define R_CR        0x00
 #define R_SR        0x04
@@ -341,11 +344,51 @@ static const TypeInfo ci2c_info = {
 
 /* ------------------------------------------------------------ Si5351 */
 
+#define SI5351_XTAL 24576000.0      /* the board's oscillator */
+
+/* A PLL's or MultiSynth's ratio from its eight registers (AN619). */
+static double si5351_ratio(const uint8_t *r)
+{
+    uint32_t p1 = (r[2] & 3) << 16 | r[3] << 8 | r[4];
+    uint32_t p2 = (r[5] & 15) << 16 | r[6] << 8 | r[7];
+    uint32_t p3 = (r[5] >> 4) << 16 | r[0] << 8 | r[1];
+
+    return p3 ? (p1 + 512 + (double)p2 / p3) / 128 : 0;
+}
+
+/*
+ * CLK0's rate now. Settings that can't run (a plan half written: the VCO
+ * outside 600-900 MHz) leave it as it was; the reference is always the
+ * oscillator (EXT CLK isn't modelled).
+ */
+static void si5351_clk0(Web888Si5351State *s)
+{
+    uint8_t ctl = s->regs[16];
+    double vco = SI5351_XTAL * si5351_ratio(&s->regs[ctl & 0x20 ? 34 : 26]);
+    double ms = si5351_ratio(&s->regs[42]);
+    uint64_t period;
+
+    if ((ctl & 0x80) || (s->regs[3] & 1) || vco < 590e6 || vco > 910e6 ||
+        ms < 4) {
+        return;
+    }
+    ms *= 1 << (s->regs[44] >> 4 & 7);
+    /* (from the ratio: clock_set_hz takes whole Hz, a trim is ppb) */
+    period = llround(1e9 * 4294967296.0 / (vco / ms));
+    if (clock_set(s->clk0, period)) {
+        clock_propagate(s->clk0);
+    }
+}
+
 static int si5351_event(I2CSlave *i2c, enum i2c_event ev)
 {
     Web888Si5351State *s = WEB888_SI5351(i2c);
     if (ev == I2C_START_SEND) {
         s->first = true;
+    } else if (ev == I2C_FINISH && s->written) {
+        /* a transfer takes effect as a whole */
+        s->written = false;
+        si5351_clk0(s);
     }
     return 0;
 }
@@ -372,6 +415,7 @@ static int si5351_send(I2CSlave *i2c, uint8_t data)
             qemu_log("si5351: reg %3u <- 0x%02x\n", s->ptr, data);
         }
         s->regs[s->ptr++] = data;
+        s->written = true;
     }
     return 0;
 }
@@ -382,6 +426,13 @@ static void si5351_reset_hold(Object *obj, ResetType type)
     memset(s->regs, 0, sizeof(s->regs));
     s->ptr = 0;
     s->first = false;
+    s->written = false;
+    clock_set(s->clk0, 0);
+}
+
+static void si5351_init(Object *obj)
+{
+    WEB888_SI5351(obj)->clk0 = qdev_init_clock_out(DEVICE(obj), "clk0");
 }
 
 static const Property si5351_props[] = {
@@ -394,7 +445,7 @@ static void si5351_class_init(ObjectClass *klass, const void *data)
     I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
-    dc->desc = "Si5351 clock generator (register file stub)";
+    dc->desc = "Si5351 clock generator (registers and CLK0)";
     k->event = si5351_event;
     k->recv = si5351_recv;
     k->send = si5351_send;
@@ -406,6 +457,7 @@ static const TypeInfo si5351_info = {
     .name = TYPE_WEB888_SI5351,
     .parent = TYPE_I2C_SLAVE,
     .instance_size = sizeof(Web888Si5351State),
+    .instance_init = si5351_init,
     .class_init = si5351_class_init,
 };
 

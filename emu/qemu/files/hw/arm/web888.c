@@ -29,6 +29,7 @@
 #include "target/arm/arm-powerctl.h"
 #include "target/arm/cpu.h"
 #include "hw/arm/web888.h"
+#include "hw/dma/xlnx-zynq-devcfg.h"
 #include "hw/misc/web888_pl.h"
 #include "hw/i2c/cadence_i2c.h"
 #include "hw/gpio/zynq_gpio.h"
@@ -114,7 +115,8 @@ void web888_board_init(MachineState *machine, qemu_irq *pic,
                        DeviceState *slcr, struct arm_boot_info *binfo)
 {
     Web888MachineState *wm = WEB888_MACHINE(machine);
-    DeviceState *pl, *i2c, *gpio;
+    DeviceState *pl, *i2c, *gpio, *si;
+    XlnxZynqDevcfg *devcfg;
     SysBusDevice *sbd;
     I2CBus *bus;
     uint8_t *rom = g_malloc0(WEB888_EEPROM_SIZE);
@@ -126,35 +128,6 @@ void web888_board_init(MachineState *machine, qemu_irq *pic,
         qdev_connect_gpio_out_named(slcr, "cpu-reset", i,
             qemu_allocate_irq(web888_cpu_reset_line, wm, i));
     }
-
-    /* PL */
-    pl = qdev_new(TYPE_WEB888_PL);
-    sbd = SYS_BUS_DEVICE(pl);
-    sysbus_realize_and_unref(sbd, &error_fatal);
-    sysbus_mmio_map(sbd, 0, WEB888_CFG_BASE);
-    sysbus_mmio_map(sbd, 1, WEB888_STS_BASE);
-    sysbus_mmio_map(sbd, 2, WEB888_PPS_BASE);
-    for (int i = 0; i < 4; i++) {
-        sysbus_connect_irq(sbd, i, pic[SPI_F2P0 + i]);
-    }
-
-    /* GPIO */
-    gpio = qdev_new(TYPE_ZYNQ_GPIO);
-    sbd = SYS_BUS_DEVICE(gpio);
-    sysbus_realize_and_unref(sbd, &error_fatal);
-    sysbus_mmio_map(sbd, 0, 0xE000A000);
-    sysbus_connect_irq(sbd, 0, pic[SPI_GPIO]);
-    qdev_connect_gpio_out_named(pl, "pps", 0, qdev_get_gpio_in(gpio, 54));
-    qdev_connect_gpio_out(gpio, 10,
-                          qdev_get_gpio_in(pl, WEB888_GPIO_IN_HFVHF));
-    qdev_connect_gpio_out(gpio, 13,
-                          qdev_get_gpio_in(pl, WEB888_GPIO_IN_ATT_CLK));
-    qdev_connect_gpio_out(gpio, 12,
-                          qdev_get_gpio_in(pl, WEB888_GPIO_IN_ATT_LATCH));
-    qdev_connect_gpio_out(gpio, 11,
-                          qdev_get_gpio_in(pl, WEB888_GPIO_IN_ATT_DATA));
-    qdev_connect_gpio_out(gpio, 49,
-                          qdev_get_gpio_in(pl, WEB888_GPIO_IN_REFCLK));
 
     /* I2C0 with EEPROM and Si5351 */
     i2c = qdev_new(TYPE_CADENCE_I2C);
@@ -174,7 +147,42 @@ void web888_board_init(MachineState *machine, qemu_irq *pic,
     at24c_eeprom_init_rom(bus, 0x50, WEB888_EEPROM_SIZE, rom,
                           WEB888_EEPROM_SIZE);
     g_free(rom);
-    i2c_slave_create_simple(bus, TYPE_WEB888_SI5351, 0x60);
+    si = DEVICE(i2c_slave_create_simple(bus, TYPE_WEB888_SI5351, 0x60));
+
+    /* PL: its clock from the Si5351, its bitstream by the PS's port */
+    pl = qdev_new(TYPE_WEB888_PL);
+    sbd = SYS_BUS_DEVICE(pl);
+    qdev_connect_clock_in(pl, "adc", qdev_get_clock_out(si, "clk0"));
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, WEB888_CFG_BASE);
+    sysbus_mmio_map(sbd, 1, WEB888_STS_BASE);
+    sysbus_mmio_map(sbd, 2, WEB888_PPS_BASE);
+    sysbus_mmio_map(sbd, 3, WEB888_EV_BASE);
+    for (int i = 0; i < 4; i++) {
+        sysbus_connect_irq(sbd, i, pic[SPI_F2P0 + i]);
+    }
+    devcfg = XLNX_ZYNQ_DEVCFG(object_resolve_path_type("",
+                              TYPE_XLNX_ZYNQ_DEVCFG, NULL));
+    devcfg->pl_bits = web888_pl_bits;
+    devcfg->pl_opaque = pl;
+
+    /* GPIO */
+    gpio = qdev_new(TYPE_ZYNQ_GPIO);
+    sbd = SYS_BUS_DEVICE(gpio);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, 0xE000A000);
+    sysbus_connect_irq(sbd, 0, pic[SPI_GPIO]);
+    qdev_connect_gpio_out_named(pl, "pps", 0, qdev_get_gpio_in(gpio, 54));
+    qdev_connect_gpio_out(gpio, 10,
+                          qdev_get_gpio_in(pl, WEB888_GPIO_IN_HFVHF));
+    qdev_connect_gpio_out(gpio, 13,
+                          qdev_get_gpio_in(pl, WEB888_GPIO_IN_ATT_CLK));
+    qdev_connect_gpio_out(gpio, 12,
+                          qdev_get_gpio_in(pl, WEB888_GPIO_IN_ATT_LATCH));
+    qdev_connect_gpio_out(gpio, 11,
+                          qdev_get_gpio_in(pl, WEB888_GPIO_IN_ATT_DATA));
+    qdev_connect_gpio_out(gpio, 49,
+                          qdev_get_gpio_in(pl, WEB888_GPIO_IN_REFCLK));
 }
 
 static char *web888_get_mac(Object *obj, Error **errp)
