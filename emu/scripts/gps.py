@@ -8,8 +8,11 @@
 # square FN42aa, eight satellites.
 #
 #   scripts/gps.py SOCKET     connects to the UART's socket, ends with it
+import fcntl
 import socket
+import struct
 import sys
+import termios
 import time
 
 
@@ -45,6 +48,13 @@ for _ in range(100):
         time.sleep(.1)
 else:
     sys.exit("no socket")
+
+
+def unread():
+    """Bytes QEMU hasn't taken: the guest isn't reading its UART."""
+    return struct.unpack("i", fcntl.ioctl(s, termios.TIOCOUTQ, b"\0" * 4))[0]
+
+
 s.settimeout(0.01)
 try:
     while True:
@@ -56,6 +66,7 @@ try:
                 break
         except TimeoutError:
             pass
-        s.sendall(burst(int(due)).encode())
+        if not unread():            # else this burst is lost, as on a wire
+            s.sendall(burst(int(due)).encode())
 except (OSError, KeyboardInterrupt):
     pass

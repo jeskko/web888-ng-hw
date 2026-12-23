@@ -440,7 +440,10 @@ static void rx_produce(Web888PLState *s)
         for (unsigned f = 0; f < k; f++) {
             double key = 1;
             if (s->has_keyed) {
-                key = key_level(s, st->t0 + (double)st->samples * st->decim -
+                /* sample n leaves the chain at the end of its frame, when
+                 * the counter moves to n + 1 */
+                key = key_level(s, st->t0 +
+                                (double)(st->samples + 1) * st->decim -
                                 rx_delay(s), 2 * st->decim);
             }
             for (int ch = 0; ch < s->nrx; ch++) {

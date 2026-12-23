@@ -12,6 +12,12 @@
 #      running, the slot marked good, the tunnel clients there but none
 #      running (web888.txt sets none up); after power-off the password
 #      line reads "(set)" and web888-setup.log is on the FAT
+#      the receiver and the clocks, on the FPGA build web888d loads (the
+#      model becomes the slot's bitstream, run.sh --bits): a Kiwi client's
+#      audio tone and waterfall carriers; chrony takes the GPS and its PPS
+#      (run.sh --gps); web888d trims the ADC clock, 3 ppm off, to it; a
+#      keyed carrier falls at the UTC second by the IQ's GPS timestamps
+#      (needs python3 numpy and websocket-client)
 #   2. static network from web888.txt; the log is rewritten only because
 #      it changed
 #   3. slot A without a kernel: U-Boot uses up its tries, slot B boots
@@ -40,8 +46,7 @@
 # web888-ng-os v0.7.0), web888d loads websdr_pfb.bit; CHANNELIZER=1 sets
 # the line too; STANDARD=1 sets bitstream = standard. From os v0.10.0
 # only a line in web888.txt goes on web888d's command line (else web888d's
-# configuration, default auto: the channelizer). The emulated PL is the
-# standard one whatever is loaded, so bins mode isn't tested.
+# configuration, default auto: the channelizer).
 #
 # The boot loader update (os v0.10.0, web888-bootloader): the FAT's
 # u-boot.img gets trailing bytes before the first boot (U-Boot's SPL reads
@@ -50,7 +55,7 @@
 # and the next boot (2.) starts with it.
 set -euo pipefail
 EMU=$(cd "$(dirname "$0")/.." && pwd)
-[ $# -ge 1 ] || { sed -n '4,28p' "$0" >&2; exit 2; }
+[ $# -ge 1 ] || { sed -n '4,34p' "$0" >&2; exit 2; }
 IMAGE=$1
 W=${2:-$EMU/build/sd-image-test}
 SSH_PORT=22322 WEB_PORT=28173
@@ -93,10 +98,14 @@ slot_debugfs() { # slot_debugfs PARTNO < commands
 	rm -f "$W/slot.ext4"
 }
 
+BITS="websdr_hf websdr_pfb"
 for p in 2 3; do
 	read -r start size < <(part $p)
 	dd if="$IMG" of="$W/slot.ext4" bs=512 skip="$start" count="$size" status=none
 	debugfs -R "dump /boot/zynq-web888.dtb $W/board.dtb" "$W/slot.ext4" > /dev/null 2>&1
+	for b in $BITS; do # (both slots hold the same system)
+		debugfs -R "dump /usr/share/web888/$b.bit $W/$b.bit" "$W/slot.ext4" > /dev/null 2>&1
+	done
 	rm -f "$W/slot.ext4"
 	[ -s "$W/board.dtb" ] || { echo "no /boot/zynq-web888.dtb in partition $p" >&2; exit 1; }
 	"$EMU/scripts/emu-dtb.sh" "$W/board.dtb" "$W/emu.dtb"
@@ -114,7 +123,10 @@ on() { "${SSH[@]}" "$@"; }
 
 boot() { # boot WAIT_REGEX SECS
 	"$VM" start --bootrom --boot-mode sd --sd "$IMG" --mac $MAC --log \
-		--ssh-port $SSH_PORT --web-port $WEB_PORT --hpsdr-port 21124
+		--ssh-port $SSH_PORT --web-port $WEB_PORT --hpsdr-port 21124 \
+		--bits "$(printf "$W/%s.bit," $BITS | sed 's/,$//')" \
+		--gps --adc-ppb 3000 \
+		--scene 14074000:-40:1000:0.5,7001000:-40,77500:-50:pps
 	"$VM" wait "$1" "$2"
 }
 wait_ssh() {
@@ -293,6 +305,26 @@ with open(sys.argv[1], "ab") as f:
 	check "its settings gone" on '! test -e /run/systemd/netlogd.conf.d/web888d.conf'
 	kill $rxpid 2> /dev/null || true
 	wait $rxpid 2> /dev/null || true
+fi
+# the receiver and the clocks
+sig=0x0e5d2010
+[ "${STANDARD:-0}" = 1 ] && sig=0x0e5d020c
+check "the FPGA is the build web888d loaded ($sig)" grep -q "web888-pl: bitstream .*: signature $sig" <<< "$("$VM" log)"
+check "GPS: chrony takes it" on 'for i in $(seq 120); do chronyc -n sources | grep -q "^#[-*+] GPS" && exit 0; sleep 1; done; exit 1'
+check "GPS: web888d trims the ADC clock (3 ppm)" on 'for i in $(seq 120); do journalctl -b -u web888d | grep -Eq "ADC clock trimmed \+(29|30)[0-9][0-9]\." && exit 0; sleep 1; done; exit 1'
+# v0.23.1 and before went on tuning by the rate before the trim
+if on 'v=$(web888d --version | cut -d" " -f2); [ "$(printf "%s\n" 0.23.2 "$v" | sort -V | sed -n 1p)" = 0.23.2 ]'; then
+	ppm() { curl -sk --max-time 20 "https://127.0.0.1:$WEB_PORT/api/status" | sed -n 's/.*"clock_ppm":\([-0-9.]*\).*/\1/p'; }
+	check "GPS: the channels follow the trim" bash -c "$(declare -f ppm); WEB_PORT=$WEB_PORT; for i in \$(seq 30); do ppm | awk '{ exit !(\$1 < 0.1 && \$1 > -0.1) }' && [ -n \"\$(ppm)\" ] && exit 0; sleep 1; done; exit 1"
+fi
+if python3 -c 'import numpy, websocket' 2> /dev/null; then
+	kiwi() { python3 "$EMU/tests/kiwi-check.py" --port $WEB_PORT "$@"; }
+	kiwi --freq 14074 --tone 1000 --secs 5 --expect-wf 7001,14074 > "$W/kiwi.log" 2>&1 && r=0 || r=1
+	check "receiver: audio tone and waterfall carriers" test $r = 0
+	kiwi --pps 77.5 --secs 8 > "$W/kiwi-pps.log" 2>&1 && r=0 || r=1
+	check "receiver: GPS timestamps on the UTC second ($(sed -n 's/^pps: //p' "$W/kiwi-pps.log"))" test $r = 0
+else
+	echo "skip: receiver checks (python3 numpy, websocket-client)"
 fi
 check "admin hash in /config" on 'grep -q admin_hash /config/web888d.toml'
 check "tunnel clients installed" on 'test -x /usr/bin/frpc -a -x /usr/bin/cloudflared -a -x /usr/bin/rathole -a -x /usr/bin/chisel'

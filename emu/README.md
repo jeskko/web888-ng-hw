@@ -2,11 +2,12 @@
 
 QEMU 11.1.2 out-of-tree patch set: a `web888` machine (subclass of
 `xilinx-zynq-a9`) with `web888-pl`, a model of the FPGA logic
-(CFG/STS/PPS FIFO, RX and WF DMA rings with synthetic DDC data per
-`../fpga/doc/register-map.md`), Cadence I2C with a 24c64 EEPROM and an
-Si5351 stub, and Zynq GPIO. The goal is to boot the **stock** firmware
-(kernel with the closed `zynqsdr` driver, stock server) offline against
-the model.
+(`../fpga/doc/register-map.md`: the standard build's RX and WF rings, the
+channelizer's bins, power, zoom and tuner, the PPS counter and stamp, all
+with synthetic data from a scene of carriers), Cadence I2C with a 24c64
+EEPROM and an Si5351, and Zynq GPIO. It boots the **stock** firmware
+(kernel with the closed `zynqsdr` driver, stock server) and web888-ng-os
+offline against the model.
 
 Vendor binaries (kernel, initramfs, DTB, SD image) are extracted locally
 from the release zip and never committed.
@@ -25,15 +26,37 @@ from the release zip and never committed.
 | H. updates of that image (RAUC) | done: `tests/ota.sh` (streamed install, power cut during an install, a bad update rolled back) |
 | I. chain-loading from the stock firmware (`../tools/chainboot`) | done: our image and the stock kernel both chain-load |
 
+| J. the channelizer, the PPS stamp, the ADC clock from the Si5351, a GPS receiver | done (2026-12-23): `tests/pfb-check.py` against the gateware's own coefficients; web888d in bins mode (audio, waterfall), chrony on GPS + PPS, the ADC clock trimmed to GPS, Kiwi IQ timestamps on a keyed carrier's edges |
+
+## The PL model
+
+* **Which build** it is follows `--sig`, or, with `--bits FILE.bit,...`,
+  the bitstream the guest loads through the FPGA manager (recognised by
+  its hash; another one leaves the model as it is).
+* **The scene** (`--scene`, frequencies as at the antenna, and `--noise`)
+  is computed in closed form per carrier for each output, not by running
+  the ADC's 122.88 MS/s through the gateware's arithmetic. An item
+  `f:dB:pps` is keyed like DCF77: down for the first 100 ms of each UTC
+  second.
+* **Time** counts in ADC clocks. The Si5351's registers give the clock's
+  rate (`--adc-ppb` puts the oscillator off), the PPS edges are on the
+  host's UTC seconds, and `--gps` sends NMEA for them to the guest's
+  second UART.
+
 ## Files
 
 * `build-qemu.sh`: fetch QEMU 11.1.2, apply `qemu/patches/*`, copy `qemu/files/`, build arm-softmmu
 * `make-sdimage.sh`: SD image plus zImage/initramfs/DTB from the release zip (`FW_ZIP=...`)
 * `make-dtb.sh`: emulator DT from the vendor DT (changes listed in the script header);
   `NG_NODE=1` gives `web888-emu-ng.dtb` with the open driver's `web888-ng,sdr` node
-* `run.sh`: boot (`--mac`, `--dna`, `--stock-sig`, `--sig`, `--scene`, `--dtb` options;
+* `run.sh`: boot (`--mac`, `--dna`, `--stock-sig`, `--sig`, `--bits`, `--scene`,
+  `--gps`, `--dtb`, ... options: `./run.sh --help`;
   model properties after `--`, e.g. `-- -global web888-pl.rx-bursts-start=4294940000`
   to start the RX burst counter just before its 32-bit wrap)
+* `tests/run-baremetal.sh`: the model without an OS, a few seconds: the
+  standard build's registers and rings, and `tests/pfb-check.py`, the
+  channelizer's (HF, VHF, noise) against an independent computation from
+  the gateware's coefficient files
 * `tests/vm.sh`: drive the serial console from scripts
 * `tests/kiwi-check.py`: Kiwi-protocol client; checks audio and waterfall
   end to end (needs python3 `websocket-client` and `numpy`)
@@ -44,6 +67,7 @@ from the release zip and never committed.
   files, so they share nothing)
 * `scripts/emu-dtb.sh`: the emulator's DT changes applied to a built DTB
 * `scripts/bootbin.py`: boot.bin partition extraction
+* `scripts/bitsigs.py`, `scripts/gps.py`: behind `--bits` and `--gps`
 
 ## Quick start
 
@@ -70,6 +94,13 @@ MAC), or put `MAC=` and `DNA=` in `local.conf` (not versioned).
   tests are fine; CPU load and throughput numbers say nothing about the
   real board. A kernel without SW PAN would be faster here, but that is a
   security feature of the real image.
+  So `zsdr-test`'s 64-bin line fails here (31 MB/s: the guest's first
+  read takes as long as the ring lasts); 40 bins pass.
+* **What the channelizer's model leaves out**: the datapath's rounding
+  and clipping, ADC overload, the RF path switch and the attenuator, and
+  the clock from EXT CLK. Its pipeline delays (`PFB_LATENCY`,
+  `TUNE_LATENCY`) are web888d's own figures, so timestamps that agree
+  here say that the arithmetic is right, not that the figures are.
 * **The PL model always answers on the bus**, and its clocks and resets
   are ideal. It could not show the hang the first open bitstream caused
   on a real board (a PL reset held by gated fclk0,
