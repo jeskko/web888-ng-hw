@@ -206,6 +206,32 @@ struct zsdr_pps_stamp {
 #define ZSDR_PPS_STAMP		_IOR(ZSDR_IOC_TYPE, 0x28, struct zsdr_pps_stamp)
 
 /*
+ * The rings mapped instead of read (the open driver from 2026-12-24; ENOTTY
+ * and ENODEV before): mmap(PROT_READ, MAP_SHARED) of a ring's bytes
+ * (zsdr_pfb_info; RX's 0x7fc00) at offset ZSDR_RING_OFFSET(stream), then
+ * ZSDR_RING_NEXT gives back the first `release` bytes of what the call
+ * before handed out, and hands out what is new: `length` bytes from
+ * `offset`, up to the ring's end at most (then 0 is the next offset; bytes
+ * not released are handed out again). Only what is handed out may be read:
+ * the rest is stale in the CPU's cache. Don't mix with the stream's read
+ * ioctl. A reader more than a ring behind finds new data mixed into the old
+ * (RX with the open bitstream skips ahead, counted in rx_overruns, but
+ * can't tell for bytes still held).
+ */
+#define ZSDR_RING_BINS		(1u << 0)
+#define ZSDR_RING_POWER		(1u << 1)
+#define ZSDR_RING_RX		(1u << 2)
+#define ZSDR_RING_OFFSET(s)	((s) << 24)
+struct zsdr_ring_next {
+	__u32 stream;			/* one ZSDR_RING_* */
+	__u32 release;			/* bytes done with */
+	__u32 offset;			/* out: in the ring */
+	__u32 length;			/* out */
+};
+
+#define ZSDR_RING_NEXT		_IOWR(ZSDR_IOC_TYPE, 0x29, struct zsdr_ring_next)
+
+/*
  * poll()/select() on /dev/zynqsdr: POLLIN when a running RX, WF, bins or
  * power stream has new data, POLLPRI when the PPS FIFO is not empty.
  */

@@ -62,9 +62,12 @@
 #define STS_MAP		0x78	/* with the zoom engine's word and the PPS stamp */
 #define PPS_SIZE	0x1000
 #define EV_SIZE		0x200
-#define EV_MAP		0x204	/* with the zoom engine's job word */
+#define EV_ZOOM_END	0x204	/* with the zoom engine's job word */
+#define EV_MAP		0x400	/* and the tuner's users from 32 on */
 #define EV_ZOOM		128
-#define EV_TUNE		64	/* the tuner's words: 64 + 2u (low), 65 + 2u (high) */
+/* the tuner's words of user u (low, then high): 64 + 2u, from 32 on 128 + 2u */
+#define EV_TUNE(u)	(((u) < 32 ? 64 : 128) + 2 * (u))
+#define MAX_TUNE	64
 #define TUNE_R2		40	/* the tuner's rate: 12 kS/s, as R2 = 40 */
 
 /* CFG */
@@ -154,6 +157,7 @@ struct zsdr_stream {
 	u32 bursts;		/* ring length */
 	u32 bytes;
 	u32 rd;			/* read offset in the ring, bytes */
+	u32 held;		/* bytes from rd handed out by ZSDR_RING_NEXT */
 	u64 rd_abs;		/* bytes consumed since start (RX, ext) */
 	u32 hw_last;		/* last STS 0x38 value (RX, ext) */
 	u32 hw_wraps;		/* its wraps since start */
@@ -190,6 +194,9 @@ struct zsdr {
 	int irqs[NIRQS];	/* IRQ_F2P 0..3, or < 0 */
 
 	struct mutex lock;	/* ioctls, open/release, remove */
+	struct mutex map_lock;	/* the mapped rings' faults, remove */
+	bool unmap;		/* unbinding; under map_lock */
+	struct address_space *mapping;	/* the open file's; under lock */
 	atomic_t opened;
 	spinlock_t irq_lock;
 	wait_queue_head_t wq;
@@ -316,6 +323,7 @@ static u32 pps_count(struct zsdr *z)
 static void stream_reset(struct zsdr *z, int i)
 {
 	z->s[i].rd = 0;
+	z->s[i].held = 0;
 	z->s[i].rd_abs = 0;
 	z->s[i].hw_last = 0;
 	z->s[i].hw_wraps = 0;
@@ -355,6 +363,7 @@ static u32 rx_avail_ext(struct zsdr *z)
 		z->rx_overrun_bytes += to - s->rd_abs;
 		s->rd_abs = to;
 		s->rd = do_div(to, RING_BYTES);
+		s->held = 0;
 	}
 	return hw_abs - s->rd_abs;
 }
@@ -397,9 +406,58 @@ static long stream_read(struct zsdr *z, int i, u32 uaddr, u32 len)
 			return -EFAULT;
 		s->rd = (s->rd + chunk) % s->bytes;
 		s->rd_abs += chunk;
+		s->held = 0;
 		done += chunk;
 	}
 	return done;
+}
+
+/*
+ * The reader of a mapped ring (zsdr_mmap): give back the first `release`
+ * bytes of what it was handed, and hand it the new data up to the ring's
+ * end, made visible to the CPU.
+ */
+static long ring_next(struct zsdr *z, struct zsdr_ring_next *rn)
+{
+	struct zsdr_stream *s;
+	u32 n, had;
+	int i;
+
+	switch (rn->stream) {
+	case ZSDR_RING_BINS:
+		i = S_BINS;
+		break;
+	case ZSDR_RING_POWER:
+		i = S_PW;
+		break;
+	case ZSDR_RING_RX:
+		if (!z->ext)
+			return -EOPNOTSUPP;
+		i = S_RX;
+		break;
+	default:
+		return -EINVAL;
+	}
+	if (!running(z, i))
+		return -EINVAL;
+	s = &z->s[i];
+	if (rn->release > s->held)
+		return -EINVAL;
+	s->rd = (s->rd + rn->release) % s->bytes;
+	s->rd_abs += rn->release;
+	had = s->held - rn->release;
+	s->held = had;
+	n = i == S_RX ? rx_avail_ext(z) : avail(z, i);
+	n = min(n, s->bytes - s->rd);
+	/* RX skipped ahead: nothing of it was handed out before */
+	had = min(s->held, n);
+	if (n > had)
+		dma_sync_single_for_cpu(z->dev, s->dma + s->rd + had, n - had,
+					DMA_FROM_DEVICE);
+	s->held = n;
+	rn->offset = s->rd;
+	rn->length = n;
+	return 0;
 }
 
 static void stream_program(struct zsdr *z, int i)
@@ -570,6 +628,12 @@ static int pl_attach(struct zsdr *z)
 			(u64)z->cfg_len, (u64)z->sts_len, CFG_SIZE, STS_SIZE);
 		return -ENODEV;
 	}
+	if (pfb && (z->nrx > MAX_TUNE || (z->nrx > 32 && z->ev_len < EV_MAP))) {
+		dev_warn_ratelimited(z->dev,
+			"channelizer bitstream with %u tuner users: not supported (EV window 0x%llx bytes)\n",
+			z->nrx, (u64)z->ev_len);
+		return -ENODEV;
+	}
 	if (!pfb && (!z->nrx || z->nrx > MAX_RX)) {
 		dev_warn_ratelimited(z->dev, "no SDR logic (signature 0x%08x)\n",
 				     sig);
@@ -587,7 +651,7 @@ static int pl_attach(struct zsdr *z)
 	z->signature = sig;
 	z->ext = (sig >> 16) == SIG_OPEN;
 	z->pfb = pfb;
-	z->zoom = pfb && z->sts_len >= STS_ZOOM + 4 && z->ev_len >= EV_MAP &&
+	z->zoom = pfb && z->sts_len >= STS_ZOOM + 4 && z->ev_len >= EV_ZOOM_END &&
 		  (sts_r32(z, STS_ZOOM) >> 28) == 1;
 	z->build_id = z->ext ? sts_r32(z, STS_BUILD) : 0;
 
@@ -619,6 +683,8 @@ static int zsdr_open(struct inode *inode, struct file *f)
 		return -EBUSY;
 	mutex_lock(&z->lock);
 	ret = pl_attach(z);
+	if (!ret)
+		z->mapping = f->f_mapping;
 	mutex_unlock(&z->lock);
 	if (ret) {
 		atomic_set(&z->opened, 0);
@@ -637,6 +703,7 @@ static int zsdr_release(struct inode *inode, struct file *f)
 		stop_all(z);
 		disarm_irqs(z);
 	}
+	z->mapping = NULL;	/* a mapping would have kept the file */
 	mutex_unlock(&z->lock);
 	atomic_set(&z->opened, 0);
 	kref_put(&z->ref, zsdr_free);
@@ -925,9 +992,9 @@ static long zsdr_ioctl_locked(struct zsdr *z, unsigned int cmd,
 			u32 hi = (p.freq >> 32) & 0xffff;
 
 			writel(lower_32_bits(p.freq),
-			       z->ev + 4 * (EV_TUNE + 2 * p.channel));
+			       z->ev + 4 * EV_TUNE(p.channel));
 			writel(hi | (p.freq ? BIT(31) : 0),
-			       z->ev + 4 * (EV_TUNE + 2 * p.channel + 1));
+			       z->ev + 4 * EV_TUNE(p.channel) + 4);
 			return 0;
 		}
 		cfg_w64(z, CFG_RX_NCO(p.channel), p.freq);
@@ -1022,6 +1089,17 @@ static long zsdr_ioctl_locked(struct zsdr *z, unsigned int cmd,
 		return copy_to_user(up, &ps, sizeof(ps)) ? -EFAULT : 0;
 	}
 
+	case ZSDR_RING_NEXT: {
+		struct zsdr_ring_next rn;
+
+		if (copy_from_user(&rn, up, sizeof(rn)))
+			return -EFAULT;
+		r = ring_next(z, &rn);
+		if (r)
+			return r;
+		return copy_to_user(up, &rn, sizeof(rn)) ? -EFAULT : 0;
+	}
+
 	case ZSDR_GET_STATS: {
 		struct zsdr_stats st;
 
@@ -1043,12 +1121,69 @@ static long zsdr_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	return r;
 }
 
+/*
+ * The rings mapped read-only (cached; ZSDR_RING_NEXT makes new data
+ * visible). By page fault, under a lock of its own: the ioctls copy to and
+ * from user memory with z->lock held, so nothing under the mmap lock may
+ * take that one. An unbind sets `unmap` and zaps the pages; later accesses
+ * get SIGBUS.
+ */
+static vm_fault_t zsdr_vm_fault(struct vm_fault *vmf)
+{
+	struct zsdr *z = to_zsdr(vmf->vma->vm_file);
+	struct zsdr_stream *s = vmf->vma->vm_private_data;
+	unsigned long off = vmf->address - vmf->vma->vm_start;
+	vm_fault_t r = VM_FAULT_SIGBUS;
+
+	mutex_lock(&z->map_lock);
+	if (!z->unmap && off < PAGE_ALIGN(s->bytes))
+		r = vmf_insert_pfn(vmf->vma, vmf->address,
+				   page_to_pfn(virt_to_page(s->buf + off)));
+	mutex_unlock(&z->map_lock);
+	return r;
+}
+
+static const struct vm_operations_struct zsdr_vm_ops = {
+	.fault = zsdr_vm_fault,
+};
+
+static int zsdr_mmap(struct file *f, struct vm_area_struct *vma)
+{
+	struct zsdr *z = to_zsdr(f);
+	struct zsdr_stream *s;
+
+	/* bytes: ZSDR_RING_OFFSET(stream) */
+	switch ((u64)vma->vm_pgoff << PAGE_SHIFT) {
+	case ZSDR_RING_OFFSET(ZSDR_RING_BINS):
+		s = &z->s[S_BINS];
+		break;
+	case ZSDR_RING_OFFSET(ZSDR_RING_POWER):
+		s = &z->s[S_PW];
+		break;
+	case ZSDR_RING_OFFSET(ZSDR_RING_RX):
+		s = &z->s[S_RX];
+		break;
+	default:
+		return -EINVAL;
+	}
+	if (vma->vm_flags & VM_WRITE)
+		return -EPERM;
+	if (vma->vm_end - vma->vm_start > PAGE_ALIGN(s->bytes))
+		return -EINVAL;
+	vm_flags_mod(vma, VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY,
+		     VM_MAYWRITE);
+	vma->vm_private_data = s;
+	vma->vm_ops = &zsdr_vm_ops;
+	return 0;
+}
+
 static const struct file_operations zsdr_fops = {
 	.owner		= THIS_MODULE,
 	.open		= zsdr_open,
 	.release	= zsdr_release,
 	.unlocked_ioctl	= zsdr_ioctl,
 	.poll		= zsdr_poll,
+	.mmap		= zsdr_mmap,
 	.llseek		= noop_llseek,
 };
 
@@ -1143,6 +1278,7 @@ static int zsdr_probe(struct platform_device *pdev)
 		return ret;
 	z->dev = dev;
 	mutex_init(&z->lock);
+	mutex_init(&z->map_lock);
 	spin_lock_init(&z->irq_lock);
 	init_waitqueue_head(&z->wq);
 	platform_set_drvdata(pdev, z);
@@ -1243,6 +1379,11 @@ static void zsdr_remove(struct platform_device *pdev)
 		stop_all(z);
 	disarm_irqs(z);
 	z->gone = true;
+	mutex_lock(&z->map_lock);
+	z->unmap = true;
+	mutex_unlock(&z->map_lock);
+	if (z->mapping)
+		unmap_mapping_range(z->mapping, 0, 0, 1);
 	mutex_unlock(&z->lock);
 	wake_up_interruptible(&z->wq);
 	/* let outstanding bursts drain before the buffers go away */

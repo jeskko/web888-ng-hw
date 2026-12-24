@@ -798,6 +798,65 @@ static void t_tune(void)
 	ioctl(fd, ZSDR_RX_START, 40);	/* the next test starts afresh */
 }
 
+/* the mapped bins ring: 2 s of 64 bins (gen 3, running) */
+static void t_map(const struct zsdr_pfb_info *in)
+{
+	struct zsdr_ring_next rn = { .stream = ZSDR_RING_BINS };
+	uint32_t last = UINT32_MAX, len = in->bins_ring_bytes;
+	long frames = 0, gaps = 0, n;
+	double t0, cpu0, pw[64];
+	struct rusage ru;
+	const char *ring;
+	bool bad = false;
+
+	CHECK(mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+		   ZSDR_RING_OFFSET(ZSDR_RING_BINS)) == MAP_FAILED && errno == EPERM,
+	      "mmap for writing: EPERM");
+	CHECK(mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 8 << 24) == MAP_FAILED &&
+	      errno == EINVAL, "mmap of no ring: EINVAL");
+	ring = mmap(NULL, len, PROT_READ, MAP_SHARED, fd,
+		    ZSDR_RING_OFFSET(ZSDR_RING_BINS));
+	CHECK(ring != MAP_FAILED, "mmap of the bins ring, %u bytes", len);
+	if (ring == MAP_FAILED)
+		return;
+	/* what is there is old: give it back */
+	CHECK(ioctl(fd, ZSDR_RING_NEXT, &rn) == 0, "RING_NEXT");
+	rn.release = rn.length + 128;
+	CHECK(ioctl(fd, ZSDR_RING_NEXT, &rn) < 0 && errno == EINVAL,
+	      "RING_NEXT giving back too much: EINVAL");
+	rn.release = 0;
+	pn = 0;
+	getrusage(RUSAGE_SELF, &ru);
+	cpu0 = cpu_secs(&ru.ru_utime) + cpu_secs(&ru.ru_stime);
+	t0 = now();
+	while (now() - t0 < 2 && !bad) {
+		if (ioctl(fd, ZSDR_RING_NEXT, &rn) < 0 ||
+		    rn.offset + rn.length > len) {
+			bad = true;
+			break;
+		}
+		if (rn.length > sizeof(pbuf) - pn * 8)
+			rn.length = sizeof(pbuf) - pn * 8;
+		memcpy(pbuf + pn, ring + rn.offset, rn.length);
+		pn += rn.length / 8;
+		rn.release = rn.length;
+		if (rn.offset + rn.length == len)
+			continue;	/* the rest is at the start */
+		n = pfb_parse_bins(3, 64, pw, &gaps, &last);
+		if (n < 0)
+			bad = true;
+		else
+			frames += n;
+		usleep(5000);
+	}
+	getrusage(RUSAGE_SELF, &ru);
+	CHECK(!bad && gaps == 0 && fabs(frames / 2.0 / in->frame_hz - 1) < 0.03,
+	      "mapped, 2 s of 64 bins: %ld frames (%.0f/s), gaps %ld, CPU %.1f %%",
+	      frames, frames / 2.0, gaps,
+	      100 * (cpu_secs(&ru.ru_utime) + cpu_secs(&ru.ru_stime) - cpu0) / 2);
+	munmap((void *)ring, len);
+}
+
 static void t_pfb(void)
 {
 	struct zsdr_pfb_info in = { 0 };
@@ -927,6 +986,7 @@ static void t_pfb(void)
 		      "frame rate %.0f/s (want %.0f: the ADC clock %.2f MHz)",
 		      got, want, got * 2048 / 1e6);
 	}
+	t_map(&in);
 	CHECK(pfb_start(0, 0) == 0 && pfb_read(ZSDR_PFB_BINS, b, sizeof(b)) == -EINVAL,
 	      "PFB_START 0: stopped");
 }
