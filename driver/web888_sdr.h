@@ -232,6 +232,52 @@ struct zsdr_ring_next {
 #define ZSDR_RING_NEXT		_IOWR(ZSDR_IOC_TYPE, 0x29, struct zsdr_ring_next)
 
 /*
+ * The raw ADC samples around an event (register-map.md "The raw ADC
+ * capture"), in channelizer bitstreams that have it; without: EOPNOTSUPP.
+ * ARM starts filling a ring (allocated at the first ARM, ENOMEM if it
+ * can't be), over and over, until a trigger: the ADC's overflow, |sample|
+ * >= `level` (0: not), or the TRIGGER op. It goes on for `post` samples more
+ * (rounded up to 64) and stops: state DONE. Then the ring, mapped at
+ * ZSDR_RING_OFFSET(ZSDR_RING_CAPTURE), holds the samples (s16) in order from
+ * offset `next` round to it again (from 0 if not FULL, and stale before
+ * DONE); the last one's number is end_sample (zsdr_stats.adc_samples
+ * counts them), the trigger's `after` less. ARM again for another. Every op
+ * gives back the state. It writes 246 MB/s to memory while armed.
+ */
+#define ZSDR_RING_CAPTURE	(1u << 3)
+
+#define ZSDR_CAPTURE_STATUS	0
+#define ZSDR_CAPTURE_ARM	1
+#define ZSDR_CAPTURE_TRIGGER	2
+#define ZSDR_CAPTURE_OFF	3
+
+#define ZSDR_CAPTURE_ON_OVERFLOW (1u << 0)	/* triggers */
+
+#define ZSDR_CAPTURE_IS_OFF	0		/* state */
+#define ZSDR_CAPTURE_IS_ARMED	1
+#define ZSDR_CAPTURE_IS_TRIGGERED 2
+#define ZSDR_CAPTURE_IS_DONE	3
+
+#define ZSDR_CAPTURE_FULL	(1u << 0)	/* flags: the ring went round */
+#define ZSDR_CAPTURE_BROKEN	(1u << 1)	/* samples missing: don't use it */
+
+struct zsdr_capture {
+	__u32 op;
+	__u32 triggers;			/* ARM */
+	__u32 level;			/* ARM; up to 32767 */
+	__u32 post;			/* ARM; less than the ring */
+	__u32 state;			/* out, from here */
+	__u32 flags;
+	__u32 ring_bytes;
+	__u32 next;
+	__u32 after;
+	__u32 reserved;
+	__u64 end_sample;
+};
+
+#define ZSDR_CAPTURE		_IOWR(ZSDR_IOC_TYPE, 0x2a, struct zsdr_capture)
+
+/*
  * poll()/select() on /dev/zynqsdr: POLLIN when a running RX, WF, bins or
  * power stream has new data, POLLPRI when the PPS FIFO is not empty.
  */

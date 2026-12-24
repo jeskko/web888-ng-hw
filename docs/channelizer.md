@@ -388,8 +388,10 @@ flowchart LR
   only tap 0 (three half-blocks: written in ascending order, read in
   descending) chooses between RAMs. The sums are two DSP cascades, tap t
   running t clocks behind tap 0, and the rounding is a constant in the
-  first DSP. Coefficients: 6 ROMs, taps t and T − 1 − t sharing one
-  through its two ports (the prototype is symmetric); a ROM word holds
+  first DSP. Coefficients: 6 ROMs, taps t and T − 1 − t sharing one (the
+  prototype is symmetric) and its single port: a word serves a tap for two
+  clocks, so t reads at even positions and T − 1 − t at odd ones (Vivado
+  2026.1 builds a ROM read on two ports twice). A ROM word holds
   four coefficients as h[4m + f] = c + f·d + r_f (35 bits, exact:
   `scripts/pack_coef.py`), one BRAM36 a ROM.
   * Until 2026-12-24 the history was 2T + 1 = 23 banks in rotation, all
@@ -451,9 +453,13 @@ the room for the longest one.
 On the A9, web888d on bins tops out at 10-14 listeners with waterfalls
 (server `doc/m6-channelizer.md` §6): reading 64 bins at 60 kS/s, and
 turning and decimating each user's bin, take most of both cores. The
-tuner (`rtl/fft/pfb_tune.v`, `TUNE` = 32 users) does the per-user part
-in the PL and hands 12 kS/s receivers to the stock RX ring, so the CPU
-gets the audio rate (32 users: 3 MB/s) instead of the bins.
+tuner (`rtl/fft/pfb_tune.v`, `TUNE` = 64 users, 32 until 2026-12-24) does
+the per-user part in the PL and hands 12 kS/s receivers to the stock RX
+ring, so the CPU gets the audio rate (64 users: 6 MB/s) instead of the
+bins. The numbers below are the 32-user tuner's; 64 take twice the
+history (8 BRAM36, in two banks of 4096 × 36), 7680 of the 10 240 clocks
+between outputs (of 8192 at 98.304 MHz), and one more bit in the EV
+window (users 32..63 at words 192..255).
 
 * **Tuning**: a user is a 48-bit frequency word (the stock RX NCO's,
   f / fs × 2^48). Its bin is k = round(inc / 2^36), its offset from the
@@ -777,6 +783,24 @@ with the clock.
 * **Not known yet**: real VHF signals (no VHF antenna yet); the VHF
   input's filter (what else folds in: FM broadcast 88-98.3 MHz would
   land mirrored on 98.3-108.6 MHz), its gain, the noise figure.
+
+### 3.11 The raw ADC samples around an event (2026-12-24)
+
+What overloads the ADC is often over in microseconds, and none of the
+streams shows it: the power line says which band rose, 0.3 ms at a time.
+`rtl/adc_capture.v` keeps the ADC's own samples, all of them, in a DDR ring
+through the port the channelizer left free (HP3): four samples a word,
+246 MB/s, a quarter of what the port takes. A trigger (the ADC's overflow
+pin, a level, or software) lets it go on for a set number of bursts and
+then stops the feed at a burst's end, so the ring freezes with what came
+before and after. The driver gives it 4 MB: 2^21 samples, 17 ms.
+
+It writes only while armed, and takes no block RAM (the writer's FIFO is 64
+words of LUT RAM). A word lost to a slow memory, or the ADC clock's PLL
+unlocking, ends the capture and marks it `broken`: a gap in it would be
+invisible. `make sim-capture` runs 240 captures with every sample its own
+number: each ring in order, its end and its trigger where the registers say;
+then a PLL unlock and a memory that stops.
 
 ## 4. Server side
 

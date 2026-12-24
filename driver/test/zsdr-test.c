@@ -818,7 +818,7 @@ static void t_map(const struct zsdr_pfb_info *in)
 	CHECK(mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
 		   ZSDR_RING_OFFSET(ZSDR_RING_BINS)) == MAP_FAILED && errno == EPERM,
 	      "mmap for writing: EPERM");
-	CHECK(mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 8 << 24) == MAP_FAILED &&
+	CHECK(mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 16 << 24) == MAP_FAILED &&
 	      errno == EINVAL, "mmap of no ring: EINVAL");
 	ring = mmap(NULL, len, PROT_READ, MAP_SHARED, fd,
 		    ZSDR_RING_OFFSET(ZSDR_RING_BINS));
@@ -867,6 +867,90 @@ static void t_map(const struct zsdr_pfb_info *in)
 	munmap((void *)ring, len);
 }
 
+static int capture(struct zsdr_capture *c, __u32 op)
+{
+	c->op = op;
+	return ioctl(fd, ZSDR_CAPTURE, c);
+}
+
+/* until it's done, 0.5 s at most */
+static int capture_wait(struct zsdr_capture *c)
+{
+	double t0 = now();
+
+	do {
+		usleep(2000);
+		if (capture(c, ZSDR_CAPTURE_STATUS))
+			return 0;
+	} while (c->state != ZSDR_CAPTURE_IS_DONE && now() - t0 < 0.5);
+	return c->state == ZSDR_CAPTURE_IS_DONE;
+}
+
+/* the raw ADC samples around a trigger: by software, then by a level under
+ * the peak they had */
+static void t_capture(void)
+{
+	struct zsdr_capture c = { .post = 100000 };
+	struct zsdr_stats s0, s1;
+	const int16_t *ring;
+	__u32 i, n, peak = 0, level;
+	double pw = 0;
+	int x;
+
+	if (capture(&c, ZSDR_CAPTURE_STATUS)) {
+		CHECK(errno == EOPNOTSUPP || errno == ENOTTY,
+		      "no raw ADC capture in this bitstream");
+		return;
+	}
+	CHECK(c.state == ZSDR_CAPTURE_IS_OFF && c.ring_bytes > 0, "CAPTURE: off");
+	CHECK(capture(&c, ZSDR_CAPTURE_TRIGGER) < 0 && errno == ENXIO,
+	      "TRIGGER when off: ENXIO");
+	c.post = c.ring_bytes / 2;
+	CHECK(capture(&c, ZSDR_CAPTURE_ARM) < 0 && errno == EINVAL,
+	      "ARM with more after the trigger than the ring: EINVAL");
+	n = c.ring_bytes / 2;
+	ring = mmap(NULL, c.ring_bytes, PROT_READ, MAP_SHARED, fd,
+		    ZSDR_RING_OFFSET(ZSDR_RING_CAPTURE));
+	CHECK(ring != MAP_FAILED, "mmap of its ring, %u bytes", c.ring_bytes);
+	if (ring == MAP_FAILED)
+		return;
+	c.post = 100000;
+	CHECK(capture(&c, ZSDR_CAPTURE_ARM) == 0, "ARM");
+	usleep(50000);
+	capture(&c, ZSDR_CAPTURE_STATUS);
+	CHECK(c.state == ZSDR_CAPTURE_IS_ARMED && (c.flags & ZSDR_CAPTURE_FULL),
+	      "armed, the ring full after 50 ms (state %u, flags %u)", c.state, c.flags);
+	ioctl(fd, ZSDR_GET_STATS, &s0);
+	CHECK(capture(&c, ZSDR_CAPTURE_TRIGGER) == 0 && capture_wait(&c), "TRIGGER: done");
+	ioctl(fd, ZSDR_GET_STATS, &s1);
+	CHECK(c.after >= 100000 && c.after < 100000 + 2 * 64 + 3 &&
+	      c.flags == ZSDR_CAPTURE_FULL,
+	      "%u samples after the trigger, flags %u", c.after, c.flags);
+	CHECK(c.end_sample - c.after >= s0.adc_samples && c.end_sample <= s1.adc_samples,
+	      "its end by the sample counter: %.3f ms after the call",
+	      (double)(c.end_sample - s0.adc_samples) / 122880.0);
+	for (i = 0; i < n; i++) {
+		x = ring[i] < 0 ? -ring[i] : ring[i];
+		pw += (double)x * x;
+		if (x > (int)peak)
+			peak = x;
+	}
+	CHECK(peak > 0, "its samples: peak %u (STS %u), rms %.1f", peak, s1.adc_peak,
+	      sqrt(pw / n));
+
+	level = c.level = peak * 3 / 4 + 1;
+	c.post = 1000000;
+	CHECK(capture(&c, ZSDR_CAPTURE_ARM) == 0 && capture_wait(&c) &&
+	      !(c.flags & ZSDR_CAPTURE_BROKEN), "level %u: done", level);
+	i = (c.next / 2 + 2 * n - 1 - c.after) % n;
+	x = ring[i];
+	CHECK(x >= (int)level - 1 || x <= 1 - (int)level,
+	      "the sample that triggered: %d (then %d, before %d)", x,
+	      ring[(i + 1) % n], ring[(i + n - 1) % n]);
+	CHECK(capture(&c, ZSDR_CAPTURE_OFF) == 0 && c.state == ZSDR_CAPTURE_IS_OFF, "OFF");
+	munmap((void *)ring, c.ring_bytes);
+}
+
 static void t_pfb(void)
 {
 	struct zsdr_pfb_info in = { 0 };
@@ -874,7 +958,7 @@ static void t_pfb(void)
 	static float line[2048];
 	double pw[64], t0, cpu0;
 	long lines = 0, bad = 0, frames = 0, gaps = 0, n;
-	uint32_t last = UINT32_MAX, f0;
+	uint32_t last = UINT32_MAX, f0, flags0;
 	int kmax = 2, kmin = 2, k, sel[65], i;
 	struct rusage ru;
 	char b[64];
@@ -950,9 +1034,13 @@ static void t_pfb(void)
 	/* 64 bins (gen 2), then 65: truncated, still 64 */
 	for (i = 0; i < 65; i++)
 		sel[i] = 100 + i;
+	pfb_status(&st);
+	flags0 = st.flags;
 	CHECK(pfb_mask(2, sel, 64) == 0, "SET_MASK gen 2, 64 bins");
 	usleep(20000);
-	CHECK(pfb_status(&st) == 0 && st.gen == 2 && !(st.flags & 0x10),
+	/* (0x10, more than 64 set, stays until the PL is configured again) */
+	CHECK(pfb_status(&st) == 0 && st.gen == 2 &&
+	      (st.flags & 0x10) == (flags0 & 0x10),
 	      "STATUS gen %u, flags 0x%x", st.gen, st.flags);
 	CHECK(pfb_mask(3, sel, 65) == 0, "SET_MASK gen 3, 65 bins");
 	usleep(20000);
@@ -997,6 +1085,7 @@ static void t_pfb(void)
 		      got, want, got * 2048 / 1e6);
 	}
 	t_map(&in);
+	t_capture();
 	CHECK(pfb_start(0, 0) == 0 && pfb_read(ZSDR_PFB_BINS, b, sizeof(b)) == -EINVAL,
 	      "PFB_START 0: stopped");
 }

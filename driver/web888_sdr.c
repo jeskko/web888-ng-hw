@@ -59,7 +59,7 @@
 
 #define CFG_SIZE	0xb4	/* stock 0xa0; 0xa0.. the channelizer's */
 #define STS_SIZE	0x58	/* stock maps 0x18; 0x18.. are extensions */
-#define STS_MAP		0x78	/* with the zoom engine's word and the PPS stamp */
+#define STS_MAP		0x88	/* with the zoom engine's word, the PPS stamp and the capture */
 #define PPS_SIZE	0x1000
 #define EV_SIZE		0x200
 #define EV_ZOOM_END	0x204	/* with the zoom engine's job word */
@@ -89,12 +89,20 @@
 #define  PFB_BINS	BIT(0)
 #define  PFB_POWER	BIT(1)
 #define  PFB_ZOOM	BIT(2)
+#define  PFB_CAP	BIT(3)
+#define  PFB_CAP_OVF	BIT(8)		/* the ADC's overflow triggers */
+#define  PFB_CAP_NOW	BIT(9)		/* a trigger */
+#define  PFB_CAP_ALL	(PFB_CAP | PFB_CAP_OVF | PFB_CAP_NOW)
 #define  PFB_GEN(g)	((g) << 4)
 #define CFG_BINS_ADDR	0xa4
 #define CFG_BINS_LEN	0xa8
 #define CFG_PW_FRAMES	0xaa
 #define CFG_PW_ADDR	0xac
 #define CFG_PW_LEN	0xb0
+#define CFG_CAP_ADDR	0xb4	/* the raw ADC capture */
+#define CFG_CAP_LEN	0xb8	/* [15:0] ring bursts - 1, [31:16] bursts after the trigger */
+#define CFG_CAP_LEVEL	0xbc
+#define CFG_CAP_END	0xc0
 
 /* STS */
 #define STS_SIG		0x00
@@ -122,6 +130,13 @@
 #define STS_STAMP_SAMPLE 0x60
 #define STS_STAMP_FRAMES 0x68	/* stream s: frames 0x68 + 8s, phase 0x6c + 8s */
 #define STS_STAMP_END	0x78
+#define STS_CAP		0x78	/* the capture: [31:28] 1: there; the ones below; [15:0] next burst */
+#define  CAP_BERR	BIT(20)
+#define  CAP_BROKEN	BIT(19)
+#define  CAP_FULL	BIT(18)
+#define  CAP_STATE(v)	(((v) >> 16) & 3)
+				/* 0x7c samples after the trigger, 0x80 the last one's number (64 bits) */
+#define STS_CAP_END	0x88
 #define ZOOM_QUEUE	16
 
 #define SIG_OPEN	0x0e5d
@@ -137,6 +152,9 @@
  * of power lines (~30 lines) */
 #define BINS_BURSTS	0x4000
 #define PW_BURSTS	0x2000
+/* the raw ADC capture's: 4 MB, 2^21 samples, 17 ms */
+#define CAP_BURSTS	0x8000
+#define CAP_SAMPLES	64		/* in a burst */
 #define PFB_NBINS	2048
 #define PFB_MAX_SEL	64
 
@@ -188,6 +206,8 @@ struct zsdr {
 	bool ext;		/* open bitstream: extension registers */
 	bool pfb;		/* the channelizer build */
 	bool zoom;		/* with the zoom engine */
+	bool capture;		/* and the raw ADC capture */
+	bool cap_synced;	/* its ring made visible to the CPU */
 	u16 ctrl;		/* shadow of CFG control (only this driver writes it) */
 	u16 pfb_ctrl;		/* and of CFG 0xa0 */
 	unsigned int nrx;
@@ -201,6 +221,7 @@ struct zsdr {
 	spinlock_t irq_lock;
 	wait_queue_head_t wq;
 	struct zsdr_stream s[NSTREAMS];
+	struct zsdr_stream cap;	/* only its buffer (set under map_lock) */
 	int pps_irq;
 	bool pps_armed;
 
@@ -653,6 +674,8 @@ static int pl_attach(struct zsdr *z)
 	z->pfb = pfb;
 	z->zoom = pfb && z->sts_len >= STS_ZOOM + 4 && z->ev_len >= EV_ZOOM_END &&
 		  (sts_r32(z, STS_ZOOM) >> 28) == 1;
+	z->capture = pfb && z->sts_len >= STS_CAP_END && z->cfg_len >= CFG_CAP_END &&
+		     (sts_r32(z, STS_CAP) >> 28) == 1;
 	z->build_id = z->ext ? sts_r32(z, STS_BUILD) : 0;
 
 	/* the channelizer's rings use RX's and WF0's interrupt lines, its
@@ -791,6 +814,86 @@ static int read_stamp(struct zsdr *z, struct zsdr_pps_stamp *ps)
 			return 0;
 	}
 	return -EAGAIN;
+}
+
+static int capture_arm(struct zsdr *z, const struct zsdr_capture *c)
+{
+	struct zsdr_stream *s = &z->cap;
+	u32 post = DIV_ROUND_UP(c->post, CAP_SAMPLES);
+
+	if (c->triggers & ~ZSDR_CAPTURE_ON_OVERFLOW || c->level > 32767 ||
+	    c->post > (CAP_BURSTS - 2) * CAP_SAMPLES)
+		return -EINVAL;
+	if (!s->buf) {
+		void *buf = dma_alloc_noncoherent(z->dev, CAP_BURSTS * BURST,
+						  &s->dma, DMA_FROM_DEVICE,
+						  GFP_KERNEL | __GFP_NOWARN);
+
+		if (!buf)
+			return -ENOMEM;
+		mutex_lock(&z->map_lock);
+		s->bursts = CAP_BURSTS;
+		s->bytes = CAP_BURSTS * BURST;
+		s->buf = buf;
+		mutex_unlock(&z->map_lock);
+	}
+	/* low and high again: the logic lets the last bursts out first */
+	pfb_ctrl_write(z, z->pfb_ctrl & ~PFB_CAP_ALL);
+	cfg_w32(z, CFG_CAP_ADDR, s->dma);
+	cfg_w32(z, CFG_CAP_LEN, post << 16 | (s->bursts - 1));
+	cfg_w32(z, CFG_CAP_LEVEL, c->level);
+	z->cap_synced = false;
+	pfb_ctrl_write(z, z->pfb_ctrl | PFB_CAP |
+		       (c->triggers & ZSDR_CAPTURE_ON_OVERFLOW ? PFB_CAP_OVF : 0));
+	return 0;
+}
+
+static long capture_ioctl(struct zsdr *z, void __user *up)
+{
+	struct zsdr_capture c;
+	u32 st;
+	int r;
+
+	if (!z->capture)
+		return -EOPNOTSUPP;
+	if (copy_from_user(&c, up, sizeof(c)))
+		return -EFAULT;
+	switch (c.op) {
+	case ZSDR_CAPTURE_STATUS:
+		break;
+	case ZSDR_CAPTURE_ARM:
+		r = capture_arm(z, &c);
+		if (r)
+			return r;
+		break;
+	case ZSDR_CAPTURE_TRIGGER:
+		if (!(z->pfb_ctrl & PFB_CAP))
+			return -ENXIO;
+		cfg_w16(z, CFG_PFB_CTRL, z->pfb_ctrl | PFB_CAP_NOW);
+		cfg_w16(z, CFG_PFB_CTRL, z->pfb_ctrl);
+		break;
+	case ZSDR_CAPTURE_OFF:
+		pfb_ctrl_write(z, z->pfb_ctrl & ~PFB_CAP_ALL);
+		break;
+	default:
+		return -EINVAL;
+	}
+	st = sts_r32(z, STS_CAP);
+	c.state = CAP_STATE(st);
+	c.flags = (st & CAP_FULL ? ZSDR_CAPTURE_FULL : 0) |
+		  (st & (CAP_BROKEN | CAP_BERR) ? ZSDR_CAPTURE_BROKEN : 0);
+	c.ring_bytes = CAP_BURSTS * BURST;
+	c.next = (st & 0xffff) % CAP_BURSTS * BURST;
+	c.after = sts_r32(z, STS_CAP + 4);
+	c.reserved = 0;
+	c.end_sample = sts_r32(z, STS_CAP + 8) |
+		       (u64)sts_r32(z, STS_CAP + 12) << 32;
+	if (c.state == ZSDR_CAPTURE_IS_DONE && !z->cap_synced) {
+		dma_sync_single_for_cpu(z->dev, z->cap.dma, z->cap.bytes,
+					DMA_FROM_DEVICE);
+		z->cap_synced = true;
+	}
+	return copy_to_user(up, &c, sizeof(c)) ? -EFAULT : 0;
 }
 
 /* the channelizer build's ioctls */
@@ -945,6 +1048,8 @@ static long zsdr_ioctl_locked(struct zsdr *z, unsigned int cmd,
 		if (!z->pfb)
 			return -ENODEV;
 		return pfb_ioctl(z, cmd, up);
+	case ZSDR_CAPTURE:
+		return capture_ioctl(z, up);
 	}
 
 	switch (cmd) {
@@ -1136,7 +1241,7 @@ static vm_fault_t zsdr_vm_fault(struct vm_fault *vmf)
 	vm_fault_t r = VM_FAULT_SIGBUS;
 
 	mutex_lock(&z->map_lock);
-	if (!z->unmap && off < PAGE_ALIGN(s->bytes))
+	if (!z->unmap && s->buf && off < PAGE_ALIGN(s->bytes))
 		r = vmf_insert_pfn(vmf->vma, vmf->address,
 				   page_to_pfn(virt_to_page(s->buf + off)));
 	mutex_unlock(&z->map_lock);
@@ -1151,24 +1256,32 @@ static int zsdr_mmap(struct file *f, struct vm_area_struct *vma)
 {
 	struct zsdr *z = to_zsdr(f);
 	struct zsdr_stream *s;
+	u32 bytes;
 
 	/* bytes: ZSDR_RING_OFFSET(stream) */
 	switch ((u64)vma->vm_pgoff << PAGE_SHIFT) {
 	case ZSDR_RING_OFFSET(ZSDR_RING_BINS):
 		s = &z->s[S_BINS];
+		bytes = s->bytes;
 		break;
 	case ZSDR_RING_OFFSET(ZSDR_RING_POWER):
 		s = &z->s[S_PW];
+		bytes = s->bytes;
 		break;
 	case ZSDR_RING_OFFSET(ZSDR_RING_RX):
 		s = &z->s[S_RX];
+		bytes = s->bytes;
+		break;
+	case ZSDR_RING_OFFSET(ZSDR_RING_CAPTURE):
+		s = &z->cap;	/* SIGBUS until the first ARM */
+		bytes = CAP_BURSTS * BURST;
 		break;
 	default:
 		return -EINVAL;
 	}
 	if (vma->vm_flags & VM_WRITE)
 		return -EPERM;
-	if (vma->vm_end - vma->vm_start > PAGE_ALIGN(s->bytes))
+	if (vma->vm_end - vma->vm_start > PAGE_ALIGN(bytes))
 		return -EINVAL;
 	vm_flags_mod(vma, VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY,
 		     VM_MAYWRITE);
@@ -1256,6 +1369,9 @@ static void zsdr_free_bufs(void *data)
 		if (z->s[i].buf)
 			dma_free_noncoherent(z->dev, z->s[i].bytes, z->s[i].buf,
 					     z->s[i].dma, DMA_FROM_DEVICE);
+	if (z->cap.buf)
+		dma_free_noncoherent(z->dev, z->cap.bytes, z->cap.buf,
+				     z->cap.dma, DMA_FROM_DEVICE);
 }
 
 /*
@@ -1283,7 +1399,7 @@ static int zsdr_probe(struct platform_device *pdev)
 	init_waitqueue_head(&z->wq);
 	platform_set_drvdata(pdev, z);
 
-	z->cfg = map_window(pdev, 0, CFG_PHYS, CFG_SIZE, &z->cfg_len);
+	z->cfg = map_window(pdev, 0, CFG_PHYS, CFG_CAP_END, &z->cfg_len);
 	if (IS_ERR(z->cfg))
 		return PTR_ERR(z->cfg);
 	z->sts = map_window(pdev, 1, STS_PHYS, STS_MAP, &z->sts_len);

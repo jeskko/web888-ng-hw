@@ -24,7 +24,7 @@ which the PS holds while fclk0 is gated; now a PL power-on counter).
 
 `rtl/fft/` holds the channelizer, a third bitstream (`websdr_pfb.bit`,
 `make pfb`, released in v0.3.0; `../docs/channelizer.md`): the whole HF
-band in 30 kHz bins, a power line and a tuner for 32 receivers. It is
+band in 30 kHz bins, a power line and a tuner for 64 receivers. It is
 not stock-compatible (web888d's bins mode, the open driver) and has run
 on the project's unit since 2026-10-29. v0.4.0 adds its zoom engine
 (power spectra of runs of bins for zoomed waterfalls; on the unit since
@@ -63,7 +63,8 @@ flowchart LR
 | PPS | `rtl/pps_counter.v` | clocks per PPS period → FIFO |
 | DNA | `rtl/dna_reader.v` | 57-bit device DNA |
 | liveness | `rtl/web888_core.v` | PLL lock, clock heartbeats and reset state on EMIO GPIO, readable from the PS without the PL's bus (`../tools/slcr-peek`) |
-| channelizer (not in the bitstream) | `rtl/fft/` | polyphase FIR, radix-2² FFT, split; `../docs/channelizer.md` |
+| raw ADC capture | `rtl/adc_capture.v` | the channelizer build's: every sample in a DDR ring until a trigger; `../docs/channelizer.md` §3.11 |
+| channelizer | `rtl/fft/` | polyphase FIR, radix-2² FFT, split; `../docs/channelizer.md` |
 
 Design choices vs. the vendor bitstream (which uses Xilinx DDS/CIC IP):
 plain Verilog only (simulates with Icarus, no IP licences), one shared
@@ -89,6 +90,7 @@ v0.2.0). Vendor design: 84 % LUT, 72 % FF, 75 % DSP, 55 % BRAM.
 | AXI | no protocol errors (memory models check burst shape, WLAST, W-before-AW, 4 KB) |
 | bus reset | the testbench keeps `ps_resetn` low throughout, as on a stock unit with fclk0 gated |
 | channelizer (`sim-fft`, `sim-split`, `sim-fir`, `sim-chain`) | each block and the whole chain bit-exact to the fixed-point model (two frames) |
+| raw ADC capture (`sim-capture`) | 240 captures, every sample its own number: in order, end and trigger where the registers say |
 
 ## Usage
 

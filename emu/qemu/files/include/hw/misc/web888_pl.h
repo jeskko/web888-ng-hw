@@ -22,8 +22,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(Web888PLState, WEB888_PL)
 #define WEB888_WIN_SIZE   0x1000
 
 #define WEB888_EV_BASE    0x43000000
-#define WEB888_CFG_BYTES  0xB4
-#define WEB888_STS_BYTES  0x78
+#define WEB888_CFG_BYTES  0xC0
+#define WEB888_STS_BYTES  0x88
 #define WEB888_MAX_RX     13
 #define WEB888_NWF        2
 #define WEB888_PPS_DEPTH  16
@@ -172,6 +172,14 @@ typedef struct Web888Pfb {
     uint64_t ctx_free, fft_free;
     bool q_ovf, bad_job;
     uint16_t jobs_done;
+
+    struct {                /* the raw ADC capture */
+        int state;          /* 0 off, 1 armed, 2 triggered, 3 done */
+        uint64_t t0, seen, trig, end;   /* ADC clocks */
+        uint64_t bursts;    /* from t0 to the end */
+        uint32_t at;
+        bool full, berr;
+    } cap;
 } Web888Pfb;
 
 struct Web888PLState {

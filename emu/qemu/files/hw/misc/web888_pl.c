@@ -898,7 +898,8 @@ static uint64_t sts_read(void *opaque, hwaddr addr, unsigned size)
     Web888PLState *s = opaque;
     uint64_t v = 0;
 
-    if ((addr >= 0x04 && addr < 0x0C) || (addr >= 0x40 && addr < 0x60)) {
+    if ((addr >= 0x04 && addr < 0x0C) || (addr >= 0x40 && addr < 0x60) ||
+        (addr >= 0x78 && addr < 0x7C)) {
         /* pointer poll: bring the rings (and the stamp) up to date first */
         pl_update(s);
     }

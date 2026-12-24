@@ -65,7 +65,7 @@ Extensions (open bitstream):
   moving them). For sample timestamps to a clock plus the pipeline delay.
 * sysfs on the platform device: `signature`, `bitstream`.
 
-The channelizer bitstream (signature 0x0E5D0010, `websdr_pfb.bit`;
+The channelizer bitstream (signature 0x0E5D4010, `websdr_pfb.bit`;
 `../fpga/doc/register-map.md` "The channelizer build"):
 
 * `ZSDR_PFB_INFO`, `ZSDR_PFB_SET_MASK` (64 words and a gen: the frames
@@ -78,6 +78,15 @@ The channelizer bitstream (signature 0x0E5D0010, `websdr_pfb.bit`;
 * No overrun detection: the rings have no lap counter. Every bins frame
   carries a frame number and every power chunk its line number, so a
   reader sees a lap as a jump.
+
+* Its tuner's 32 or 64 users are the RX channels (`RX_START` 40,
+  `RX_PARAM`, `RX_READ`).
+* The rings mapped instead of copied: `mmap()` of the bins, power or RX
+  ring (read-only, cached), then `ZSDR_RING_NEXT` gives back what was read
+  and hands out what is new, after the cache maintenance it needs.
+* `ZSDR_CAPTURE`: the raw ADC samples around an event (its overflow, a
+  level, a call), in a 4 MB ring allocated at the first use and mapped the
+  same way.
 
 ## Device tree
 

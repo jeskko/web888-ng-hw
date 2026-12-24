@@ -8,7 +8,9 @@
  *   bins   the selected bins of every frame       (CFG 0xA0 bit 0)
  *   power  |X|^2 of all bins summed over a line   (bit 1)
  *   zoom   jobs' power spectra on the power ring  (bit 2)
- *   tuner  32 receivers at 12 kS/s from the bins, on the RX ring
+ *   tuner  32 receivers at 12 kS/s from the bins, on the RX ring (64 from
+ *          2026-12-24: 0x0E5D4010, 0x0E5D4110)
+ *   capture  the raw ADC samples around a trigger   (bit 3; with 64 users)
  *
  * Nothing runs at the ADC's rate. The scene is a sum of tones, and what a
  * tone gives in each output has a closed form: frame m of bin k is
@@ -49,6 +51,8 @@
 #define PCTRL_BINS      (1 << 0)
 #define PCTRL_POWER     (1 << 1)
 #define PCTRL_ZOOM      (1 << 2)
+#define PCTRL_CAP       (1 << 3)
+#define PCTRL_CAP_NOW   (1 << 9)
 
 #define CFG_PFB_CTRL    0xA0
 #define CFG_BINS_ADDR   0xA4
@@ -56,6 +60,10 @@
 #define CFG_POWER_FR    0xAA
 #define CFG_POWER_ADDR  0xAC
 #define CFG_POWER_LEN   0xB0
+#define CFG_CAP_ADDR    0xB4
+#define CFG_CAP_LEN     0xB8
+#define CFG_CAP_POST    0xBA
+#define CFG_CAP_LEVEL   0xBC
 
 #define EV_TUNE         64
 #define EV_ZOOM         128
@@ -778,6 +786,134 @@ static uint32_t tune_produce(Web888PLState *s, uint64_t clk)
     return bursts;
 }
 
+/* ------------------------------------------------- the raw ADC capture */
+
+#define CAP_SAMPLES     (BURST / 2)     /* a burst's */
+
+/*
+ * The scene never overflows the ADC, so only the level and software
+ * trigger. Nothing is written before the end is known: then the whole ring,
+ * as it would lie (a keyed tone at its full level, the noise white).
+ */
+static void cap_synth(Web888PLState *s, uint64_t clk, double *x)
+{
+    Web888Pfb *p = &s->pfb;
+    double sigma = noise_sigma(s, s->fs / 2, 32767.0);
+    /* the same noise each time the same burst is looked at */
+    uint32_t e = clk * 0x9E3779B97F4A7C15ULL >> 40;
+
+    for (int i = 0; i < CAP_SAMPLES; i++) {
+        x[i] = sigma * p->noise[(e + i) & (PFB_NOISE - 1)][0];
+    }
+    for (int t = 0; t < s->ntones; t++) {
+        const Web888Tone *tn = &s->tones[t];
+        double amp = 32767.0 * s->gain * pow(10.0, tn->dbfs / 20.0);
+        double a = 2 * M_PI * turns(tn->ph + tn->w * (clk - p->clk0));
+        double w = 2 * M_PI * turns(tn->w);
+
+        for (int i = 0; i < CAP_SAMPLES; i++) {
+            x[i] += amp * cos(a + w * i);
+        }
+    }
+}
+
+static void cap_trigger(Web888PLState *s, uint64_t clk)
+{
+    Web888Pfb *p = &s->pfb;
+    uint64_t at = clk - p->cap.t0;
+
+    p->cap.trig = clk;
+    p->cap.bursts = at / CAP_SAMPLES + 1 + cfg_get(s, CFG_CAP_POST, 2);
+    p->cap.state = 2;
+}
+
+/* The level: a look at half a millisecond of every update's samples. */
+static void cap_level(Web888PLState *s, uint64_t clk)
+{
+    Web888Pfb *p = &s->pfb;
+    uint32_t level = cfg_get(s, CFG_CAP_LEVEL, 2);
+    uint64_t end = MIN(clk, p->cap.seen + 65536);
+
+    /* (whole bursts) */
+    for (uint64_t c = p->cap.t0 + ROUND_UP(p->cap.seen - p->cap.t0,
+                                           CAP_SAMPLES); level && c + CAP_SAMPLES <= end;
+         c += CAP_SAMPLES) {
+        double x[CAP_SAMPLES];
+
+        cap_synth(s, c, x);
+        for (int i = 0; i < CAP_SAMPLES; i++) {
+            if (fabs(x[i]) >= level + 1.0) {
+                cap_trigger(s, c + i);
+                return;
+            }
+        }
+    }
+    p->cap.seen = clk;
+}
+
+static void cap_update(Web888PLState *s, uint64_t clk)
+{
+    Web888Pfb *p = &s->pfb;
+    uint32_t ring = cfg_get(s, CFG_CAP_LEN, 2) + 1;
+    uint32_t base = cfg_get(s, CFG_CAP_ADDR, 4);
+    uint64_t first;
+
+    if (p->cap.state == 1) {
+        uint64_t n = (clk - p->cap.t0) / CAP_SAMPLES;
+
+        p->cap.at = n % ring;
+        p->cap.full = n >= ring;
+        cap_level(s, clk);
+    }
+    if (p->cap.state != 2 ||
+        clk < p->cap.t0 + p->cap.bursts * CAP_SAMPLES + 64) {
+        return;
+    }
+    first = p->cap.bursts > ring ? p->cap.bursts - ring : 0;
+    for (uint64_t b = first; b < p->cap.bursts; b++) {
+        double x[CAP_SAMPLES];
+        uint8_t out[BURST];
+
+        cap_synth(s, p->cap.t0 + b * CAP_SAMPLES, x);
+        for (int i = 0; i < CAP_SAMPLES; i++) {
+            int v = MIN(MAX(lrint(x[i]), -32768), 32767);
+
+            out[2 * i] = v;
+            out[2 * i + 1] = v >> 8;
+        }
+        if (address_space_write(&address_space_memory,
+                                base + (hwaddr)(b % ring) * BURST,
+                                MEMTXATTRS_UNSPECIFIED, out, BURST)
+            != MEMTX_OK) {
+            p->cap.berr = true;
+        }
+    }
+    p->cap.full = p->cap.bursts >= ring;
+    p->cap.at = p->cap.bursts % ring;
+    p->cap.end = p->cap.t0 + p->cap.bursts * CAP_SAMPLES - 1;
+    p->cap.state = 3;
+}
+
+static void cap_changed(Web888PLState *s, uint16_t old, uint16_t ctrl)
+{
+    Web888Pfb *p = &s->pfb;
+
+    if (p->users <= 32) {
+        return;                 /* the bitstreams before it */
+    }
+    if (!(ctrl & PCTRL_CAP)) {
+        memset(&p->cap, 0, sizeof(p->cap));
+        return;
+    }
+    if (!(old & PCTRL_CAP)) {
+        p->cap.t0 = p->cap.seen = s->clk;
+        p->cap.state = 1;
+    }
+    if (p->cap.state == 1 && (ctrl & PCTRL_CAP_NOW)) {
+        cap_trigger(s, s->clk);
+    }
+}
+
 /* -------------------------------------------------------------- engine */
 
 static void pfb_update(Web888PLState *s, uint64_t clk)
@@ -805,6 +941,9 @@ static void pfb_update(Web888PLState *s, uint64_t clk)
     if (s->rx.run && tune_produce(s, clk)) {
         qemu_irq_pulse(s->irq[2]);
     }
+    if (p->cap.state) {
+        cap_update(s, clk);
+    }
 }
 
 static void pfb_ctrl_changed(Web888PLState *s, uint16_t old, uint16_t ctrl)
@@ -828,6 +967,9 @@ static void pfb_ctrl_changed(Web888PLState *s, uint16_t old, uint16_t ctrl)
     }
     if (fall & (PCTRL_ZOOM | PCTRL_POWER)) {
         zoom_clear(p);
+    }
+    if ((ctrl | old) & PCTRL_CAP) {
+        cap_changed(s, old, ctrl);
     }
     if (s->log_regs && (rise | fall) & 7) {
         qemu_log("web888-pl: channelizer:%s%s%s, gen %u, %u frames a line\n",
@@ -883,6 +1025,16 @@ static uint32_t pfb_sts(Web888PLState *s, unsigned off)
     case 0x58:
         return 1u << 28 | p->bad_job << 25 | p->q_ovf << 24 |
                (16 - p->nqueue) << 16 | p->jobs_done;
+    case 0x78:
+        return p->users <= 32 ? 0 :
+               1u << 28 | p->cap.berr << 20 | p->cap.full << 18 |
+               p->cap.state << 16 | p->cap.at;
+    case 0x7C:
+        return p->cap.state == 3 ? p->cap.end - p->cap.trig : 0;
+    case 0x80:
+        return p->cap.state == 3 ? p->cap.end - s->count0 : 0;
+    case 0x84:
+        return p->cap.state == 3 ? (p->cap.end - s->count0) >> 32 : 0;
     default:
         return 0;
     }

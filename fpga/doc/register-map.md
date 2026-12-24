@@ -39,7 +39,7 @@ any outstanding bursts drain), latching address/length/mode at that moment.
 
 | offset | width | field |
 |---|---|---|
-| 0x00 | u32 | signature: [3:0] RX channels (hf build 12, vhf build 13, as stock; `NRX` ≤ 13), [7:4] 1 = the channelizer build (below; then 0 WF and its RX channels are the bins tuner's users, their bits [7:4] in [15:12]: 0x0E5D2010 with 32, 0x0E5D0010 without a tuner), [11:8] WF channels (2; in the channelizer build the clock plan: 0 HF at 122.88 MHz, 1 VHF at 98.304 MHz, `pfb_vhf`: 0x0E5D2110), [31:16] 0x0E5D = open design |
+| 0x00 | u32 | signature: [3:0] RX channels (hf build 12, vhf build 13, as stock; `NRX` ≤ 13), [7:4] 1 = the channelizer build (below; then 0 WF and its RX channels are the bins tuner's users, their bits [7:4] in [15:12]: 0x0E5D4010 with 64, 0x0E5D2010 with 32 (until 2026-12-24), 0x0E5D0010 without a tuner), [11:8] WF channels (2; in the channelizer build the clock plan: 0 HF at 122.88 MHz, 1 VHF at 98.304 MHz, `pfb_vhf`: 0x0E5D4110), [31:16] 0x0E5D = open design |
 | 0x04 | u16 | RX ring write pointer (completed bursts) |
 | 0x06 | u16 | WF0 ring write pointer |
 | 0x08 | u16 | WF1 ring write pointer |
@@ -168,7 +168,7 @@ then got a continuous stream: at decimation 1 that is 491 MB/s, more than
 the HP port takes. Still to confirm against the stock bitstream on
 hardware (`docs/hardware-test-plan.md`).
 
-## The channelizer build (signature 0x0E5D2010; 0x0E5D0010 without the tuner)
+## The channelizer build (signature 0x0E5D4010; 0x0E5D2010 with 32 tuner users)
 
 `web888_core` with `PFB = 1` (`make pfb`, `websdr_pfb.bit`;
 `docs/channelizer.md` §3.7) has the polyphase channelizer instead of the
@@ -176,18 +176,23 @@ RX and waterfall chains: 2048 bins of 30 kHz at 60 kS/s, at most 64 of
 them selected per frame, and a full-band power line. The shared registers
 keep their places (GPIO 0x84, PPS, DNA, build id, ADC monitors, flags);
 the WF fields read 0. Its bins ring goes out on HP0, its power line
-ring on HP1, the bins tuner's ring (below) on HP2. 122.88 MHz (HF) only.
+ring on HP1, the bins tuner's ring (below) on HP2, the raw ADC capture's
+on HP3. 122.88 MHz; `pfb_vhf` is the same at 98.304 MHz.
 
 CFG:
 
 | off | width | field |
 |---|---|---|
-| 0xA0 | u16 | control: bit 0 bins on, bit 1 power line on, bit 2 zoom engine on, [7:4] gen request (the next frame uses the mask written since, and carries this gen) |
+| 0xA0 | u16 | control: bit 0 bins on, bit 1 power line on, bit 2 zoom engine on, bit 3 the raw ADC capture on, [7:4] gen request (the next frame uses the mask written since, and carries this gen), bit 8 the ADC's overflow triggers the capture, bit 9 a trigger by software |
 | 0xA4 | u32 | bins ring physical address (128-byte aligned) |
 | 0xA8 | u16 | bins ring length − 1, in 128-byte bursts |
 | 0xAA | u16 | frames per power line (summed |X|², e.g. 20: 3000 lines a second) |
 | 0xAC | u32 | power ring physical address |
 | 0xB0 | u16 | power ring length − 1, in bursts |
+| 0xB4 | u32 | capture ring physical address |
+| 0xB8 | u16 | capture ring length − 1, in bursts |
+| 0xBA | u16 | bursts after the one the trigger is in |
+| 0xBC | u16 | the capture's level: \|sample\| ≥ it triggers (0: not) |
 
 The mask: the EV window, base + 0x3000000 (0x43000000), 64 words written
 one at a time; bit b of word w selects bin 32w + b (bin 2047 can't be
@@ -239,7 +244,24 @@ line's chunks.
   of the Blackman-Harris-windowed FFT (the window's peak 1), in units of
   the 25-bit bins squared (the bins ring's samples are those << 5).
 
-### The bins tuner (`TUNE` users, 32)
+### The raw ADC capture
+
+The ADC's samples around an event, in a ring (`rtl/adc_capture.v`,
+`docs/channelizer.md` §3.11). CFG 0xA0 bit 3 up starts writing every
+sample (s16, in order; 64 a burst); a trigger (overflow, level, bit 9)
+lets it finish its burst and 0xBA more, then it stops. Bit 3 down and up
+again: a new one.
+
+| off | width | field (STS) |
+|---|---|---|
+| 0x78 | u32 | [31:28] 1 (0: no capture in this bitstream), 20 bresp error, 19 broken (samples missing: a word lost, or the PLL unlocked), 18 the ring has been round, [17:16] 0 off, 1 armed, 2 triggered, 3 done (all in memory), [15:0] the ring's next burst: the oldest one, once round |
+| 0x7C | u32 | samples from the trigger to the last one |
+| 0x80 | u64 | the last sample's number (as counted by 0x28) |
+
+0x7C and 0x80 are good in state 3. The trigger's place is exact: the
+overflow pin's or the level's own sample (for bit 9, whichever came then).
+
+### The bins tuner (`TUNE` users, 64)
 
 Receivers at 12 kS/s from the bins (`docs/channelizer.md` §3.8): each
 user is a frequency; its bin's samples are turned to 0 Hz at the dial and
@@ -248,7 +270,8 @@ stock RX's place in the registers, so it reads like RX channels:
 
 * frequency of user u: EV window words 64 + 2u (the 48-bit phase step's
   low 32 bits) and 65 + 2u (`{enable, 15'd0, high 16 bits}`; this write
-  commits, and the user's phase restarts). The phase step is the stock RX
+  commits, and the user's phase restarts); for users 32..63, 128 + 2u and
+  129 + 2u (words 192..255: 128 is the zoom job's). The phase step is the stock RX
   NCOs': f / 122.88 MHz × 2^48. Users with enable 0 read 0.
 * ring: the stock RX registers, CFG 0x00 bit 0 (on), 0x8C (address),
   0x90 (length − 1, bursts); 0x02 (R2) is ignored (always 12 kS/s).
