@@ -5,7 +5,7 @@
 // Fixed delay of D clock-enabled cycles: out = the `in` of D enabled
 // cycles ago. Short delays are a shift register; long ones a RAM of
 // D - 1 words with a registered read-first output, which adds the last
-// cycle; from BLOCK_MIN on in block RAM.
+// cycle; from BLOCK_MIN on in block RAM, below in LUT RAM.
 
 module delay_line #(
   parameter integer W = 50,
@@ -30,8 +30,8 @@ module delay_line #(
         end
       assign out = sr[D-1];
     end else begin : g_ram
-      // BLOCK_MIN words and more pinned to block RAM (synthesis otherwise
-      // puts them in LUT RAM)
+      // both pinned: left to synthesis, long ones went to LUT RAM in one
+      // build and short ones to block RAM in another
       localparam integer A = $clog2(D - 1);
       reg [W-1:0] q = {W{1'b0}};
       reg [A-1:0] ptr = {A{1'b0}};
@@ -44,8 +44,8 @@ module delay_line #(
             q        <= mem[ptr];   // read first: written D - 1 cycles ago
             mem[ptr] <= in;
           end
-      end else begin : g_auto
-        reg [W-1:0] mem [0:D-2];
+      end else begin : g_lut
+        (* ram_style = "distributed" *) reg [W-1:0] mem [0:D-2];
         initial for (i = 0; i < D - 1; i = i + 1) mem[i] = {W{1'b0}};
         always @(posedge clk)
           if (ce) begin

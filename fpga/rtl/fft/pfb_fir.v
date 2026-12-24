@@ -168,33 +168,29 @@ module pfb_fir #(
   generate
     for (t = 0; t < NR; t = t + 1) begin : g_rom
       localparam [7:0] DIGIT = 8'h30 + t;   // T <= 19: one digit
+      // one block RAM, both its ports reading. Both reads are written in one
+      // block as here on purpose: apart, synthesis built every ROM twice.
       (* rom_style = "block" *) reg [RW-1:0] rom [0:D/2-1];
       initial $readmemh({COEF_PREFIX, DIGIT, ".mem"}, rom);
-      reg [RW-1:0] qa = 0, qqa = 0;
-      reg          la = 1'b0, lla = 1'b0;
+      localparam integer U = T - 1 - t;     // the partner: position D - 1 - k
+      reg [RW-1:0] qa = 0, qb = 0, qa2 = 0, qb2 = 0;
+      reg          la = 1'b0, lb = 1'b0, la2 = 1'b0, lb2 = 1'b0;
       always @(posedge clk)
         if (ce) begin
           qa  <= rom[k[t][LD-1:1]];
-          qqa <= qa;
+          qb  <= rom[~k[U][LD-1:1]];
+          qa2 <= qa;
+          qb2 <= qb;
           la  <= k[t][0];
-          lla <= la;
+          lb  <= ~k[U][0];
+          la2 <= la;
+          lb2 <= lb;
         end
-      assign c2[t] = qqa;
-      assign l2[t] = lla;
-      if (T - 1 - t != t) begin : g_b
-        // tap T - 1 - t: position D - 1 - k
-        localparam integer U = T - 1 - t;
-        reg [RW-1:0] qb = 0, qqb = 0;
-        reg          lb = 1'b0, llb = 1'b0;
-        always @(posedge clk)
-          if (ce) begin
-            qb  <= rom[~k[U][LD-1:1]];
-            qqb <= qb;
-            lb  <= ~k[U][0];
-            llb <= lb;
-          end
-        assign c2[U] = qqb;
-        assign l2[U] = llb;
+      assign c2[t] = qa2;
+      assign l2[t] = la2;
+      if (U != t) begin : g_b
+        assign c2[U] = qb2;
+        assign l2[U] = lb2;
       end
     end
   endgenerate
