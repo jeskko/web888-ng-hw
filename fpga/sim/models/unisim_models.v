@@ -23,15 +23,18 @@ module PLLE2_BASE #(
   output wire CLKFBOUT, CLKOUT0, CLKOUT1, CLKOUT2, CLKOUT3, CLKOUT4, CLKOUT5,
   output reg  LOCKED
 );
-  // pass-through (MULT == DIVIDE in this design)
-  assign CLKOUT0  = CLKIN1;
-  assign CLKFBOUT = CLKIN1;
+  // pass-through (MULT == DIVIDE in this design), still in reset. `lose`
+  // (set by a testbench) is a lost lock: only a reset brings it back.
+  reg lose = 1'b0;
+  assign CLKOUT0  = CLKIN1 && !RST;
+  assign CLKFBOUT = CLKOUT0;
   assign {CLKOUT1, CLKOUT2, CLKOUT3, CLKOUT4, CLKOUT5} = 5'd0;
   integer n = 0;
   initial LOCKED = 1'b0;
   always @(posedge CLKIN1) begin
-    n = n + 1;
-    if (n == 20) LOCKED <= 1'b1;
+    n = RST ? 0 : n + 1;
+    if (RST) lose = 1'b0;
+    LOCKED <= n >= 20 && !lose;
   end
 endmodule
 

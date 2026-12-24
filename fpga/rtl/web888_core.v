@@ -43,7 +43,7 @@ module web888_core #(
   // the channelizer's ROM tables (rtl/gen; Vivado finds them by name, a
   // simulation passes paths)
   parameter         TUNE_COEF_FILE  = "tune_fir.mem",
-  parameter         PFB_COEF_PREFIX = "pfb_coef_",
+  parameter         PFB_COEF_PREFIX = "pfb_cpk_",
   parameter         PFB_TW_PREFIX   = "pfb_tw_",
   parameter         PFB_SPLIT_FILE  = "pfb_split_tw.mem",
   parameter         ZOOM_WIN_FILE   = "zoom_win.mem"

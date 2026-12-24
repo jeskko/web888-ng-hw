@@ -24,7 +24,7 @@ RTL    := $(wildcard rtl/*.v) rtl/gen/rx_gain_rom.v
 TABLES := rtl/gen/sincos_qw.mem rtl/gen/rx_gain_rom.v rtl/gen/tune_fir.mem rtl/gen/tune_fir_d4.mem rtl/gen/zoom_win.mem
 SIMLIB := sim/models/unisim_models.v sim/axi_mem_slave.v
 
-.PHONY: all tables sim sim-nco sim-core sim-core-pfb sim-core-pfb-hf sim-core-pfb-vhf sim-tune sim-tune-d5 sim-tune-d4 sim-fft sim-split sim-fir sim-chain sim-zoom pfb pfb_vhf pfb-ooc hf vhf ci clean
+.PHONY: all tables sim sim-nco sim-core sim-core-pfb sim-core-pfb-hf sim-core-pfb-vhf sim-tune sim-tune-d5 sim-tune-d4 sim-fft sim-split sim-fir sim-chain sim-heal sim-ring sim-zoom pfb pfb_vhf pfb-ooc hf vhf ci clean
 
 all: sim
 
@@ -33,7 +33,7 @@ tables: $(TABLES)
 $(TABLES) &: scripts/gen_tables.py
 	$(PYTHON) scripts/gen_tables.py
 
-sim: sim-nco sim-core sim-core-pfb sim-tune sim-fft sim-split sim-fir sim-chain sim-out sim-top sim-zoom
+sim: sim-nco sim-core sim-core-pfb sim-tune sim-fft sim-split sim-fir sim-chain sim-heal sim-ring sim-out sim-top sim-zoom
 
 sim/out:
 	mkdir -p $@
@@ -54,6 +54,7 @@ sim-split: | sim/out
 	grep -q "tb_split: PASSED" sim/out/tb_split.log
 
 sim-fir: | sim/out
+	scripts/pack_coef.py --check
 	$(IVERILOG) -g2012 -Wall -o sim/out/tb_fir.vvp sim/tb_fir.v rtl/fft/pfb_fir.v
 	cd sim && $(VVP) -n out/tb_fir.vvp | tee out/tb_fir.log
 	grep -q "tb_fir: PASSED" sim/out/tb_fir.log
@@ -64,6 +65,18 @@ sim-chain: | sim/out
 	$(IVERILOG) -g2012 -Wall -o sim/out/tb_chain.vvp sim/tb_chain.v $(PFB_RTL)
 	cd sim && $(VVP) -n out/tb_chain.vvp | tee out/tb_chain.log
 	grep -q "tb_chain: PASSED" sim/out/tb_chain.log
+
+# registers upset by a bad clock: the chain comes right by itself
+sim-heal: | sim/out
+	$(IVERILOG) -g2012 -Wall -o sim/out/tb_heal.vvp sim/tb_heal.v $(PFB_RTL)
+	cd sim && $(VVP) -n out/tb_heal.vvp | tee out/tb_heal.log
+	grep -q "tb_heal: PASSED" sim/out/tb_heal.log
+
+# the ring writer stopped and started again in mid-frame
+sim-ring: | sim/out
+	$(IVERILOG) -g2012 -Wall -o sim/out/tb_ring.vvp sim/tb_ring.v rtl/axi_ring_writer.v rtl/sync_fifo.v
+	cd sim && $(VVP) -n out/tb_ring.vvp | tee out/tb_ring.log
+	grep -q "tb_ring: PASSED" sim/out/tb_ring.log
 
 sim-out: | sim/out
 	$(IVERILOG) -g2012 -Wall -o sim/out/tb_out.vvp sim/tb_out.v rtl/fft/pfb_select.v rtl/fft/pfb_power.v

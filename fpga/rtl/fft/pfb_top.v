@@ -13,7 +13,7 @@
 module pfb_top #(
   parameter integer NSEL = 64,
   // ROM tables (rtl/gen; Vivado finds them by name among the sources)
-  parameter         COEF_PREFIX = "pfb_coef_",
+  parameter         COEF_PREFIX = "pfb_cpk_",
   parameter         TW_PREFIX   = "pfb_tw_",
   parameter         SPLIT_FILE  = "pfb_split_tw.mem",
   parameter         ZOOM_WIN_FILE = "zoom_win.mem"

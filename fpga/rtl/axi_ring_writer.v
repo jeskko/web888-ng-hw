@@ -148,7 +148,8 @@ module axi_ring_writer #(
   localparam integer FW = (FRAME > 1) ? $clog2(FRAME) : 1;
   reg  [FW-1:0] fword;          // word index within the current frame
   reg           fkeep;          // current frame accepted
-  wire          in_word  = s_valid && running;
+  // (the clock after a start flushes the FIFO: a word then would be lost)
+  wire          in_word  = s_valid && running && !fifo_rst;
   wire          fstart   = (VARLEN != 0) ? s_first : (fword == 0);
   // Registered for timing: a one-cycle-old count is short by at most the one
   // word written last cycle, hence the +1 (pops only add room).
@@ -174,7 +175,8 @@ module axi_ring_writer #(
   //
   // The data check is registered for timing. A one-cycle-old result is
   // conservative (pops during a burst only shrink the estimate) except right
-  // after w_owed grows or the FIFO is flushed, so `settle` blocks those cycles.
+  // after w_owed grows or the FIFO is flushed (a start's flush is a clock
+  // after it), so `settle` blocks those cycles.
   wire [FIFO_AW+4:0] need = ({w_owed, 4'd0} + 16);
   reg  have_data, settle;
   wire oneshot_done = (oneshot_r != 0) && (aw_total >= oneshot_r);
@@ -185,7 +187,7 @@ module axi_ring_writer #(
 
   always @(posedge clk) begin
     have_data <= (fifo_count >= need);
-    settle    <= aw_fire || (start_req && idle) || rst;
+    settle    <= aw_fire || (start_req && idle) || fifo_rst || rst;
   end
 
   always @(posedge clk) begin
@@ -228,6 +230,9 @@ module axi_ring_writer #(
         overflow  <= 1'b0;
         fifo_rst  <= 1'b1;
         fword     <= 0;
+        // VARLEN: the rest of a frame that began before the start is left
+        // out (the ring starts with a header)
+        fkeep     <= 1'b0;
         frames    <= 0;
         drops     <= 0;
         bursts    <= 0;
@@ -241,7 +246,7 @@ module axi_ring_writer #(
           if (admit) frames <= frames + 1'b1;
           else       drops  <= drops + 1'b1;
         end
-        if (!admit && !oneshot_done) overflow <= 1'b1;
+        if (!admit && !oneshot_done && (VARLEN == 0 || fstart)) overflow <= 1'b1;
       end
 
       // address channel

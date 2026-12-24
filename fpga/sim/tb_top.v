@@ -88,7 +88,7 @@ module tb_top;
   .m_axi_``p``_rid(6'd0), .m_axi_``p``_rdata(64'd0), .m_axi_``p``_rresp(2'd0), \
   .m_axi_``p``_rlast(1'b0), .m_axi_``p``_rvalid(1'b0)
 
-  pfb_top #(.COEF_PREFIX("../rtl/gen/pfb_coef_"), .TW_PREFIX("../rtl/gen/pfb_tw_"),
+  pfb_top #(.COEF_PREFIX("../rtl/gen/pfb_cpk_"), .TW_PREFIX("../rtl/gen/pfb_tw_"),
             .SPLIT_FILE("../rtl/gen/pfb_split_tw.mem"),
             .ZOOM_WIN_FILE("../rtl/gen/zoom_win.mem")) dut (
     .clk(clk), .rst(rst), .adc(adc_in),

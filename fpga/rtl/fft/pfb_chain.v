@@ -9,11 +9,11 @@
 // bit-exact to the fixed-point model (web888-dsp `pfbfx`, radix-2²,
 // without its Nyquist bin); `out_frame` counts them from 0.
 //
-// The FFT carries no side data, so each frame's {valid, odd} crosses it in
-// a two-entry queue: pushed where the FIR's output index wraps (a frame
-// starts), popped where the FFT's does. Its latency is under two frames.
-// Pops wait out the first clocks, while the FFT's index registers still
-// hold their initial values.
+// The FFT carries no side data, so each frame's {valid, odd} crosses it
+// beside it: taken where the FIR's output index wraps (a frame starts),
+// given where the FFT's does. The FFT's latency is over one frame and under
+// two, so at that moment the frame coming out is always the last but one
+// that went in, whatever happened before.
 
 module pfb_chain #(
   parameter integer WI   = 16,
@@ -21,7 +21,7 @@ module pfb_chain #(
   parameter integer T    = 11,
   parameter integer LOGM = 12,
   // ROM tables (rtl/gen; Vivado finds them by name among the sources)
-  parameter         COEF_PREFIX = "pfb_coef_",
+  parameter         COEF_PREFIX = "pfb_cpk_",
   parameter         TW_PREFIX   = "pfb_tw_",
   parameter         SPLIT_FILE  = "pfb_split_tw.mem"
 ) (
@@ -56,35 +56,23 @@ module pfb_chain #(
 
   // frame starts on both sides of the FFT
   reg [LOGN-1:0] f_prev = LAST, z_prev = LAST;
-  reg [8:0]      boot = 0;
   wire push = (f_idx == 0) && (f_prev == LAST);
-  wire pop  = (z_idx == 0) && (z_prev == LAST) && boot[8];
+  wire pop  = (z_idx == 0) && (z_prev == LAST);
 
-  // the queue of {valid, odd}: q[0] oldest
-  reg [1:0] q [0:1];
-  reg [1:0] n = 0;
-  initial begin q[0] = 2'b00; q[1] = 2'b00; end
-  // what a pop takes: the oldest, or (empty) the one pushed now
-  wire [1:0] head = (n != 0) ? q[0] : {f_valid, f_odd};
-  reg  [1:0] cur = 2'b00;      // the frame coming out of the FFT
+  // {valid, odd} of the last frame in and the one before
+  reg [1:0] q0 = 2'b00, q1 = 2'b00;
+  reg [1:0] cur = 2'b00;       // the frame coming out of the FFT
   always @(posedge clk)
     if (ce) begin
       f_prev <= f_idx;
       z_prev <= z_idx;
-      if (!boot[8]) boot <= boot + 1'b1;
-      if (pop) cur <= head;
-      case ({push, pop})
-        2'b10: begin q[n[0]] <= {f_valid, f_odd}; n <= n + 1'b1; end
-        2'b01: if (n != 0) begin q[0] <= q[1]; n <= n - 1'b1; end
-        2'b11: if (n != 0) begin
-                 // one out, one in
-                 if (n == 1) q[0] <= {f_valid, f_odd};
-                 else begin q[0] <= q[1]; q[1] <= {f_valid, f_odd}; end
-               end
-        default: ;
-      endcase
+      if (push) begin
+        q0 <= {f_valid, f_odd};
+        q1 <= q0;
+      end
+      if (pop) cur <= q1;
     end
-  wire [1:0] now = pop ? head : cur;
+  wire [1:0] now = pop ? q1 : cur;
 
   wire [15:0] s_frame;
   pfb_split #(.W(W), .LOGN(LOGN), .TW_FILE(SPLIT_FILE)) split (

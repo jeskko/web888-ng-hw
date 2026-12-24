@@ -27,7 +27,7 @@ module tb_chain;
   wire out_valid;
   wire [15:0] out_frame;
 
-  pfb_chain #(.T(T), .LOGM(LOGM), .COEF_PREFIX("../rtl/gen/pfb_coef_"),
+  pfb_chain #(.T(T), .LOGM(LOGM), .COEF_PREFIX("../rtl/gen/pfb_cpk_"),
               .TW_PREFIX("../rtl/gen/pfb_tw_"), .SPLIT_FILE("../rtl/gen/pfb_split_tw.mem")) dut (
     .clk(clk), .ce(run), .adc(adc),
     .out_re(out_re), .out_im(out_im), .out_k(out_k),

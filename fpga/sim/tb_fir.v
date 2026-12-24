@@ -26,7 +26,7 @@ module tb_fir;
   wire [LOGM-2:0] out_idx;
   wire out_odd, out_valid;
 
-  pfb_fir #(.T(T), .LOGM(LOGM), .COEF_PREFIX("../rtl/gen/pfb_coef_")) dut (
+  pfb_fir #(.T(T), .LOGM(LOGM), .COEF_PREFIX("../rtl/gen/pfb_cpk_")) dut (
     .clk(clk), .ce(run), .adc(adc),
     .out_re(out_re), .out_im(out_im), .out_idx(out_idx),
     .out_odd(out_odd), .out_valid(out_valid));

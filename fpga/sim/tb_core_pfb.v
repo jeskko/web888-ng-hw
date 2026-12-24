@@ -96,7 +96,7 @@ module tb_core_pfb;
 
   web888_core #(.ROM_FILE("../rtl/gen/sincos_qw.mem"), .BUILD_ID(32'h2026_1029),
                 .PFB(1), .PFB_VHF(VHF), .TUNE_COEF_FILE(TCOEF),
-                .PFB_COEF_PREFIX("../rtl/gen/pfb_coef_"),
+                .PFB_COEF_PREFIX("../rtl/gen/pfb_cpk_"),
                 .PFB_TW_PREFIX("../rtl/gen/pfb_tw_"),
                 .PFB_SPLIT_FILE("../rtl/gen/pfb_split_tw.mem"),
                 .ZOOM_WIN_FILE("../rtl/gen/zoom_win.mem")) dut (
@@ -400,6 +400,19 @@ module tb_core_pfb;
     check("stamp bins counter is the header number",
           w[63:44] == {16'h5042, 4'd1} && w[31:0] + 16 >= st_bpos[2] / BINS_D &&
           w[31:0] < st_bpos[2] / BINS_D + 16, 1);
+
+    // the PLL loses its lock and (as the real one may) needs a reset to get
+    // it back: counted, locked again, registers and rings going on
+    dut.clkgen.pll.lose = 1'b1;
+    #4000;
+    r32(STS + 32'h20, d);
+    check("PLL unlock counted", d[31:16], 32'd1);
+    check("PLL locked again", d[8], 1'b1);
+    r32(CFG + 32'ha8, d); check("cfg kept", d, {16'd2, 16'd63});
+    r32(STS + 32'h48, w);
+    #60000;
+    r32(STS + 32'h48, d); check("bins going on", d > w[31:0], 1);
+    r32(STS + 32'h20, d); check("no second unlock", d[31:16], 32'd1);
 
     if (errors == 0) $display("tb_core_pfb: PASSED");
     else             $display("tb_core_pfb: FAILED (%0d errors)", errors);

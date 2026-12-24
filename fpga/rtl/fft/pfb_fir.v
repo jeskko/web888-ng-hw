@@ -11,26 +11,36 @@
 // exact, then rounded down by BSH bits and saturated to W (the fixed-point
 // model's branch sums, web888-dsp `pfbfx`).
 //
-// History: half-blocks of D samples (a frame's new samples), two per word,
-// one RAM of D/2 words each (a BRAM36); 2T + 1 of them in rotation, 2T
-// being read while the next is written. For a frame, tap t's samples are in
-// half-block J - 2t (k < D/2) and J - 2t - 1 (k >= D/2), J the last full
-// one, all at word D/2 - 1 - (k mod D/2): every bank reads the same word,
-// each tap picks its bank. A word holds offsets {2w, 2w + 1} (high, low):
-// the odd branch's sample, then the even branch's.
+// History: half-blocks of D samples (a frame's new samples), two per word.
+// For a frame, tap t's samples are in half-block J - 2t (k < D/2) and
+// J - 2t - 1 (k >= D/2), J the last full one, all at word D/2 - 1 -
+// (k mod D/2). A word holds offsets {2w, 2w + 1} (high, low): the odd
+// branch's sample, then the even branch's.
+//
+// Each tap has its own RAM of two half-blocks and hands them on: every word
+// is read twice, in the first half of one frame and the second half of the
+// next, and at the second time it goes into the next tap's RAM at the same
+// address, where the word it replaces was read (and handed on) a clock
+// before. So no tap ever chooses between RAMs, except tap 0: its half-blocks
+// come in ascending order and are read in descending, so it has three, one
+// being written.
+//
+// The two branch sums are DSP cascades (a tap's product is added to the sum
+// from the tap before, in the DSPs), so tap t runs t clocks behind tap 0.
 //
 // Coefficients: the prototype is symmetric, so taps t and T - 1 - t share
-// ROM t (rtl/gen/pfb_coef_t.mem, from web888-dsp examples/pfbvectors.rs),
-// word k = {h[2k+1 + tM], h[2k + tM]}; tap T - 1 - t reads word D - 1 - k
-// with its halves swapped.
+// ROM t, tap T - 1 - t reading it backwards. It is also smooth: a ROM word
+// m has four coefficients, h[4m + f] = c + f·d + r_f (scripts/pack_coef.py:
+// exactly the ones of rtl/gen/pfb_coef_t.mem, from web888-dsp
+// examples/pfbvectors.rs); c + (the rest) is the DSPs' pre-adder.
+//
+// Nothing here depends on how the counters stand to each other, so whatever
+// a bad clock (before the PLL locks, or when it loses its lock) leaves
+// behind is gone when the history has been filled anew.
 //
 // `out_valid` once 2T half-blocks have been filled; `out_odd` is the
-// frame's parity (the model's frame count). Latency: 6 + log2(T) clocks
-// after the frame's last sample to its first output.
-//
-// Every RAM and ROM output is registered twice (the block RAM's output
-// register): unregistered, a bank's 2.5 ns clock-to-out plus its fan-out
-// to the taps' bank muxes was the channelizer's critical path.
+// frame's parity (the model's frame count). Latency: T + 6 clocks after the
+// frame's last sample to its first output.
 
 module pfb_fir #(
   parameter integer WI   = 16,
@@ -39,8 +49,7 @@ module pfb_fir #(
   parameter integer T    = 11,
   parameter integer LOGM = 12,
   parameter integer BSH  = 11,
-  parameter integer LUT_BANKS = 1,                  // history banks in LUT RAM
-  parameter         COEF_PREFIX = "pfb_coef_"
+  parameter         COEF_PREFIX = "pfb_cpk_"
 ) (
   input  wire                   clk,
   input  wire                   ce,
@@ -55,13 +64,14 @@ module pfb_fir #(
   localparam integer M  = 1 << LOGM;
   localparam integer D  = M / 2;          // samples per half-block = frame step
   localparam integer LD = LOGM - 1;
-  localparam integer NB = 2 * T + 1;      // banks
-  localparam integer BB = $clog2(NB);
   localparam integer NR = (T + 1) / 2;    // coefficient ROMs
+  localparam integer DB = 9;              // d's bits
+  localparam integer EB = DB + 3;         // f·d + r_f
 
-  // ---- write side: the sample position in the half-block, the bank
+  // ---- write side: the sample position in the half-block, tap 0's RAM
   reg [LD-1:0]  s = 0;
-  reg [BB-1:0]  jb = 0;                   // bank being written
+  reg [1:0]     jb = 2'd0;                // tap 0's RAM being written, 0..2
+  reg           jp = 1'b0;                // the half-block's parity
   reg [7:0]     filled = 0;               // half-blocks completed (saturates)
   reg           jpar = 1'b0;              // parity of the frames read now
   reg [WI-1:0]  held = 0;
@@ -71,190 +81,201 @@ module pfb_fir #(
       s <= s + 1'b1;
       if (!s[0]) held <= adc;
       if (last) begin
-        jb <= (jb == NB - 1) ? {BB{1'b0}} : jb + 1'b1;
+        jb <= (jb >= 2'd2) ? 2'd0 : jb + 1'b1;
+        jp <= ~jp;
         if (filled != 8'hff) filled <= filled + 1'b1;
         // frames count from the first full history (frame 0 even)
         if (filled >= 2 * T) jpar <= ~jpar;
       end
     end
 
-  // ---- read side: output k = s, for the frame ending with bank jb - 1
-  wire [LD-1:0]   k  = s;
-  wire            hb = k[LD-1];           // second half: one bank further back
-  wire [LD-2:0]   w  = ~k[LD-2:0];        // D/2 - 1 - (k mod D/2)
-  // the bank of tap t: (jb - 1 - 2t - hb) mod NB
-  function [BB-1:0] bank_of;
-    input integer t;
-    input [BB-1:0] j;
-    input          h;
-    integer jj, hh;
-    begin
-      jj = j;
-      hh = h;
-      bank_of = (jj + 2 * NB - 1 - 2 * t - hh) % NB;
-    end
-  endfunction
-
-  // each tap's bank for the first half of a block, (jb - 1 - 2t) mod NB,
-  // kept in a register that steps with jb (the second half's is one less)
-  reg [BB-1:0] base [0:T-1];
-  integer bt;
-  initial for (bt = 0; bt < T; bt = bt + 1) base[bt] = bank_of(bt, {BB{1'b0}}, 1'b0);
+  // ---- the position, a clock later for each tap: output k and the
+  // half-block's parity; [t] is tap t's (stage 0)
+  reg [LD-1:0] k  [0:T-1];
+  reg          kp [0:T-1];
+  integer i;
+  initial for (i = 0; i < T; i = i + 1) begin k[i] = 0; kp[i] = 1'b0; end
   always @(posedge clk)
-    if (ce && last)
-      for (bt = 0; bt < T; bt = bt + 1)
-        base[bt] <= (base[bt] == NB - 1) ? {BB{1'b0}} : base[bt] + 1'b1;
-
-  // stage 1: every bank reads word w; the taps' banks, coefficient words
-  wire [2*WI-1:0] bank_q [0:NB-1];
-  genvar b, t;
-  // Banks in block RAM (a BRAM36 each, fully used), the first LUT_BANKS in
-  // LUT RAM: pinned, since synthesis otherwise moves banks to LUT RAM as
-  // other block RAM users come (with the bins tuner, past the device's).
-  generate
-    for (b = 0; b < NB; b = b + 1) begin : g_bank
-      reg [2*WI-1:0] q = 0, q2 = 0;
-      if (b < LUT_BANKS) begin : lut
-        (* ram_style = "distributed" *) reg [2*WI-1:0] mem [0:D/2-1];
-        always @(posedge clk)
-          if (ce) begin
-            if (jb == b && s[0]) mem[s[LD-1:1]] <= {held, adc};
-            q <= mem[w];
-          end
-      end else begin : bram
-        (* ram_style = "block" *) reg [2*WI-1:0] mem [0:D/2-1];
-        always @(posedge clk)
-          if (ce) begin
-            if (jb == b && s[0]) mem[s[LD-1:1]] <= {held, adc};
-            q <= mem[w];
-          end
+    if (ce) begin
+      k[0]  <= s;
+      kp[0] <= jp;
+      for (i = 1; i < T; i = i + 1) begin
+        k[i]  <= k[i-1];
+        kp[i] <= kp[i-1];
       end
+    end
+
+  // ---- the samples: stage 2, the RAMs' output registers. Tap 0: half-block
+  // jb - 1 in a frame's first half, jb - 2 = jb + 1 in its second.
+  wire [2*WI-1:0] x2 [0:T-1];
+  wire [2*WI-1:0] q0 [0:2];
+  reg  [1:0]      b0 = 2'd0, b1 = 2'd0, b2 = 2'd0;
+  wire [1:0]      jm = (jb == 2'd0) ? 2'd2 : jb - 1'b1;
+  wire [1:0]      jn = (jb >= 2'd2) ? 2'd0 : jb + 1'b1;
+  always @(posedge clk)
+    if (ce) begin
+      b0 <= s[LD-1] ? jn : jm;
+      b1 <= b0;
+      b2 <= b1;
+    end
+  genvar b, t;
+  generate
+    for (b = 0; b < 3; b = b + 1) begin : g_in
+      (* ram_style = "block" *) reg [2*WI-1:0] mem [0:D/2-1];
+      reg [2*WI-1:0] q = 0, qq = 0;
       always @(posedge clk)
-        if (ce) q2 <= q;
-      assign bank_q[b] = q2;
+        if (ce && jb == b && s[0]) mem[s[LD-1:1]] <= {held, adc};
+      always @(posedge clk)
+        if (ce) begin
+          q  <= mem[~k[0][LD-2:0]];
+          qq <= q;
+        end
+      assign q0[b] = qq;
+    end
+    assign x2[0] = b2[1] ? q0[2] : b2[0] ? q0[1] : q0[0];
+
+    // the others: half-block J - 2t of parity ~kp, J - 2t - 1 of parity kp.
+    // In a frame's second half the word read makes way for the tap before's
+    // (read at the same position, out of its RAM now: stage 1).
+    for (t = 1; t < T; t = t + 1) begin : g_tap
+      (* ram_style = "block" *) reg [2*WI-1:0] mem [0:D-1];
+      reg [2*WI-1:0] q = 0, qq = 0;
+      wire           hb = k[t][LD-1];
+      wire [LD-1:0]  ra = {hb ? kp[t] : ~kp[t], ~k[t][LD-2:0]};
+      reg  [LD-1:0]  wa = 0;
+      reg            we = 1'b0;
+      always @(posedge clk)
+        if (ce) begin
+          wa <= ra;
+          we <= hb;
+        end
+      always @(posedge clk)
+        if (ce && we) mem[wa] <= x2[t-1];
+      always @(posedge clk)
+        if (ce) begin
+          q  <= mem[ra];
+          qq <= q;
+        end
+      assign x2[t] = qq;
     end
   endgenerate
 
-  // the word written holds {x[2w], x[2w+1]} = offsets {2w, 2w+1}; the even
-  // branch takes offset 2w + 1, the odd branch offset 2w (see above)
-  // (stage 1a: the RAMs' read; 1: their output registers)
-  reg [BB-1:0] sel0 [0:T-1];
-  reg [BB-1:0] sel1 [0:T-1];
-  reg [LD-1:0] k0 = 0, k1 = 0;
-  reg          v0 = 1'b0, v1 = 1'b0, odd0 = 1'b0, odd1 = 1'b0;
-  integer i;
-  always @(posedge clk)
-    if (ce) begin
-      for (i = 0; i < T; i = i + 1) begin
-        sel0[i] <= !hb ? base[i] : (base[i] == 0) ? NB - 1 : base[i] - 1'b1;
-        sel1[i] <= sel0[i];
-      end
-      k0   <= k;
-      v0   <= (filled >= 2 * T);
-      odd0 <= jpar;
-      k1   <= k0;
-      v1   <= v0;
-      odd1 <= odd0;
-    end
-
-  // coefficients: ROM r serves taps r and T - 1 - r
-  wire [2*CB-1:0] rom_a [0:NR-1];
-  wire [2*CB-1:0] rom_b [0:NR-1];
+  // ---- the coefficients: stage 2, the ROMs' output registers (word
+  // {r3, r2, r1, d, c}) and the position's low bit
+  localparam integer RW = CB + DB + 6;
+  wire [RW-1:0] c2 [0:T-1];
+  wire          l2 [0:T-1];
   generate
     for (t = 0; t < NR; t = t + 1) begin : g_rom
       localparam [7:0] DIGIT = 8'h30 + t;   // T <= 19: one digit
-      // pinned: synthesis otherwise builds the narrow outer-tap ROMs from LUTs
-      (* rom_style = "block" *) reg [2*CB-1:0] rom [0:D-1];
-      reg [2*CB-1:0] qa = 0, qb = 0, qa2 = 0, qb2 = 0;
+      (* rom_style = "block" *) reg [RW-1:0] rom [0:D/2-1];
       initial $readmemh({COEF_PREFIX, DIGIT, ".mem"}, rom);
+      reg [RW-1:0] qa = 0, qqa = 0;
+      reg          la = 1'b0, lla = 1'b0;
       always @(posedge clk)
         if (ce) begin
-          qa  <= rom[k];
-          qb  <= rom[~k];                 // D - 1 - k
-          qa2 <= qa;
-          qb2 <= qb;
+          qa  <= rom[k[t][LD-1:1]];
+          qqa <= qa;
+          la  <= k[t][0];
+          lla <= la;
         end
-      assign rom_a[t] = qa2;
-      assign rom_b[t] = qb2;
+      assign c2[t] = qqa;
+      assign l2[t] = lla;
+      if (T - 1 - t != t) begin : g_b
+        // tap T - 1 - t: position D - 1 - k
+        localparam integer U = T - 1 - t;
+        reg [RW-1:0] qb = 0, qqb = 0;
+        reg          lb = 1'b0, llb = 1'b0;
+        always @(posedge clk)
+          if (ce) begin
+            qb  <= rom[~k[U][LD-1:1]];
+            qqb <= qb;
+            lb  <= ~k[U][0];
+            llb <= lb;
+          end
+        assign c2[U] = qqb;
+        assign l2[U] = llb;
+      end
     end
   endgenerate
 
-  // stage 2: each tap's samples and coefficients
-  reg signed [WI-1:0] xe [0:T-1];
-  reg signed [WI-1:0] xo [0:T-1];
-  reg signed [CB-1:0] ce_ [0:T-1];
-  reg signed [CB-1:0] co_ [0:T-1];
-  reg [LD-1:0] k2 = 0;
-  reg          v2 = 1'b0, odd2 = 1'b0;
-  always @(posedge clk)
-    if (ce) begin
-      for (i = 0; i < T; i = i + 1) begin
-        // word {x[2w], x[2w+1]}: even branch = offset 2w+1 (low), odd = 2w (high)
-        xe[i] <= bank_q[sel1[i]][WI-1:0];
-        xo[i] <= bank_q[sel1[i]][2*WI-1:WI];
-        if (i < NR) begin
-          // ROM word {h_odd, h_even}
-          ce_[i] <= rom_a[i][CB-1:0];
-          co_[i] <= rom_a[i][2*CB-1:CB];
-        end else begin
-          // the partner tap: word D-1-k, halves swapped
-          ce_[i] <= rom_b[T-1-i][2*CB-1:CB];
-          co_[i] <= rom_b[T-1-i][CB-1:0];
-        end
-      end
-      k2   <= k1;
-      v2   <= v1;
-      odd2 <= odd1;
-    end
-
-  // stage 3: products; then the sums (exact) in a pairwise tree of LV
-  // registered levels (one adder per level and clock: 11 taps, 4 levels)
+  // ---- the taps: 3 the coefficients' rests (f·d + r_f), 4 the pre-adders,
+  // 5 the products, 6 the sums so far. The first adds the rounding, half of
+  // the 2^BSH the sum is divided by.
   localparam integer PW = WI + CB;
   localparam integer AW = PW + $clog2(T) + 1;
-  localparam integer LV = $clog2(T);
-  reg signed [AW-1:0] te [0:(LV+1)*T-1];   // level l, term j at l*T + j
-  reg signed [AW-1:0] to [0:(LV+1)*T-1];
-  reg [LD-1:0] kd [0:LV];
-  reg          vd [0:LV];
-  reg          od [0:LV];
-  integer l, c;
-  initial
-    for (l = 0; l <= LV; l = l + 1) begin
-      kd[l] = 0; vd[l] = 1'b0; od[l] = 1'b0;
-      for (i = 0; i < T; i = i + 1) begin te[l*T + i] = 0; to[l*T + i] = 0; end
+  wire signed [AW-1:0] pe [0:T-1];
+  wire signed [AW-1:0] po [0:T-1];
+  generate
+    for (t = 0; t < T; t = t + 1) begin : g_mac
+      wire signed [CB-1:0] c  = c2[t][CB-1:0];
+      wire signed [DB-1:0] d  = c2[t][CB +: DB];
+      wire signed [1:0]    r1 = c2[t][CB+DB   +: 2];
+      wire signed [1:0]    r2 = c2[t][CB+DB+2 +: 2];
+      wire signed [1:0]    r3 = c2[t][CB+DB+4 +: 2];
+      // f = 0, 2 and f = 1, 3
+      wire signed [EB-1:0] d2  = l2[t] ? {{(EB-DB-1){d[DB-1]}}, d, 1'b0} : {EB{1'b0}};
+      wire signed [1:0]    rl  = l2[t] ? r2 : 2'sd0;
+      wire signed [1:0]    rh  = l2[t] ? r3 : r1;
+      reg signed [EB-1:0]  el3 = 0, eh3 = 0;
+      reg signed [CB-1:0]  c3  = 0, hl4 = 0, hh4 = 0;
+      reg signed [WI-1:0]  xe3 = 0, xo3 = 0, xe4 = 0, xo4 = 0;
+      reg signed [PW-1:0]  me5 = 0, mo5 = 0;
+      reg signed [AW-1:0]  pe6 = 0, po6 = 0;
+      always @(posedge clk)
+        if (ce) begin
+          el3 <= d2 + rl;
+          eh3 <= d2 + d + rh;
+          c3  <= c;
+          xe3 <= x2[t][WI-1:0];
+          xo3 <= x2[t][2*WI-1:WI];
+          // the partner tap reads its ROM backwards: its even branch has
+          // the pair's second coefficient
+          hl4 <= c3 + ((t < NR) ? el3 : eh3);
+          hh4 <= c3 + ((t < NR) ? eh3 : el3);
+          xe4 <= xe3;
+          xo4 <= xo3;
+          me5 <= hl4 * xe4;
+          mo5 <= hh4 * xo4;
+        end
+      if (t == 0) begin : g_first
+        always @(posedge clk)
+          if (ce) begin
+            pe6 <= me5 + $signed({1'b0, {{(AW-BSH-1){1'b0}}, 1'b1, {(BSH-1){1'b0}}}});
+            po6 <= mo5 + $signed({1'b0, {{(AW-BSH-1){1'b0}}, 1'b1, {(BSH-1){1'b0}}}});
+          end
+      end else begin : g_next
+        always @(posedge clk)
+          if (ce) begin
+            pe6 <= pe[t-1] + me5;
+            po6 <= po[t-1] + mo5;
+          end
+      end
+      assign pe[t] = pe6;
+      assign po[t] = po6;
     end
+  endgenerate
+
+  // ---- the last tap's position alongside its sum (stage 6), and the
+  // frame's flags, taken where tap 0 starts one
+  localparam integer DL = 6;
+  reg [LD-1:0] kd [0:DL-1];
+  initial for (i = 0; i < DL; i = i + 1) kd[i] = 0;
+  reg [T+DL-1:0] vd = 0, od = 0;
   always @(posedge clk)
     if (ce) begin
-      for (i = 0; i < T; i = i + 1) begin
-        te[i] <= xe[i] * ce_[i];
-        to[i] <= xo[i] * co_[i];
-      end
-      kd[0] <= k2; vd[0] <= v2; od[0] <= odd2;
-      c = T;
-      for (l = 0; l < LV; l = l + 1) begin
-        for (i = 0; i < T; i = i + 1)
-          if (2 * i + 1 < c) begin
-            te[(l+1)*T + i] <= te[l*T + 2*i] + te[l*T + 2*i + 1];
-            to[(l+1)*T + i] <= to[l*T + 2*i] + to[l*T + 2*i + 1];
-          end else if (2 * i < c) begin
-            te[(l+1)*T + i] <= te[l*T + 2*i];
-            to[(l+1)*T + i] <= to[l*T + 2*i];
-          end
-        c = (c + 1) / 2;
-        kd[l+1] <= kd[l]; vd[l+1] <= vd[l]; od[l+1] <= od[l];
-      end
+      kd[0] <= k[T-1];
+      for (i = 1; i < DL; i = i + 1) kd[i] <= kd[i-1];
+      vd <= {vd[T+DL-2:0], filled >= 2 * T};
+      od <= {od[T+DL-2:0], jpar};
     end
-  wire signed [AW-1:0] ae = te[LV*T];
-  wire signed [AW-1:0] ao = to[LV*T];
-  wire [LD-1:0] k4 = kd[LV];
-  wire v4 = vd[LV], odd4 = od[LV];
 
-  // stage 5: round down by BSH bits (half up), saturate to W
+  // ---- the sum divided by 2^BSH (the rounding is in it), saturated to W
   function signed [W-1:0] fit;
     input signed [AW-1:0] v;
     reg signed [AW-1:0] h;
     begin
-      h = (v + (1 <<< (BSH - 1))) >>> BSH;
+      h = v >>> BSH;
       if (h > $signed({{(AW-W+1){1'b0}}, {(W-1){1'b1}}}))
         fit = {1'b0, {(W-1){1'b1}}};
       else if (h < -$signed({{(AW-W){1'b0}}, 1'b1, {(W-1){1'b0}}}))
@@ -266,11 +287,11 @@ module pfb_fir #(
 
   always @(posedge clk)
     if (ce) begin
-      out_re    <= fit(ae);
-      out_im    <= fit(ao);
-      out_idx   <= k4;
-      out_valid <= v4;
-      out_odd   <= odd4;
+      out_re    <= fit(pe[T-1]);
+      out_im    <= fit(po[T-1]);
+      out_idx   <= kd[DL-1];
+      out_valid <= vd[T+DL-1];
+      out_odd   <= od[T+DL-1];
     end
 
 endmodule
