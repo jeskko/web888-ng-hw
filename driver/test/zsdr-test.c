@@ -776,9 +776,12 @@ static void t_tune(void)
 	      "tuner: RX_PARAM users 0 (7.074 MHz), 1 (off)");
 	CHECK(ioctl(fd, ZSDR_RX_START, 40) == 0, "tuner: RX_START 40");
 	t0 = now();
-	while ((t = now() - t0) < 1.0 && got + fb <= (long)sizeof(buf)) {
+	while ((t = now() - t0) < 1.0) {
+		/* past the buffer's end on from its start, on a whole frame */
+		long at = got % ((long)sizeof(buf) / fb * fb);
+
 		wait_ev(POLLIN, 200);
-		n = rx_read((char *)buf + got, sizeof(buf) - got);
+		n = rx_read((char *)buf + at, (long)sizeof(buf) / fb * fb - at);
 		if (n < 0)
 			break;
 		got += n;
@@ -786,6 +789,8 @@ static void t_tune(void)
 	frames = got / fb;
 	CHECK(got % fb == 0 && fabs(frames / t - 12000) < 600,
 	      "tuner: %ld frames in %.2f s (%.0f/s, 12000 due)", frames, t, frames / t);
+	if (frames > (long)sizeof(buf) / fb)
+		frames = sizeof(buf) / fb;
 	for (i = frames / 2; i < frames; i++) {
 		double r0 = buf[i * 2 * nrx], q0 = buf[i * 2 * nrx + 1];
 		double r1 = buf[i * 2 * nrx + 2], q1 = buf[i * 2 * nrx + 3];
@@ -798,7 +803,8 @@ static void t_tune(void)
 	ioctl(fd, ZSDR_RX_START, 40);	/* the next test starts afresh */
 }
 
-/* the mapped bins ring: 2 s of 64 bins (gen 3, running) */
+/* the mapped bins ring: 2 s of 40 bins (gen 4) from a fresh start, no more
+ * than the emulator keeps up with */
 static void t_map(const struct zsdr_pfb_info *in)
 {
 	struct zsdr_ring_next rn = { .stream = ZSDR_RING_BINS };
@@ -807,7 +813,7 @@ static void t_map(const struct zsdr_pfb_info *in)
 	double t0, cpu0, pw[64];
 	struct rusage ru;
 	const char *ring;
-	bool bad = false;
+	int bad = 0, sel[40];
 
 	CHECK(mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
 		   ZSDR_RING_OFFSET(ZSDR_RING_BINS)) == MAP_FAILED && errno == EPERM,
@@ -819,8 +825,12 @@ static void t_map(const struct zsdr_pfb_info *in)
 	CHECK(ring != MAP_FAILED, "mmap of the bins ring, %u bytes", len);
 	if (ring == MAP_FAILED)
 		return;
-	/* what is there is old: give it back */
-	CHECK(ioctl(fd, ZSDR_RING_NEXT, &rn) == 0, "RING_NEXT");
+	for (n = 0; n < 40; n++)
+		sel[n] = 200 + n;
+	CHECK(pfb_start(0, 0) == 0 && ioctl(fd, ZSDR_RING_NEXT, &rn) < 0 &&
+	      errno == EINVAL, "RING_NEXT while stopped: EINVAL");
+	CHECK(pfb_mask(4, sel, 40) == 0 && pfb_start(ZSDR_PFB_BINS, 0) == 0 &&
+	      ioctl(fd, ZSDR_RING_NEXT, &rn) == 0, "RING_NEXT");
 	rn.release = rn.length + 128;
 	CHECK(ioctl(fd, ZSDR_RING_NEXT, &rn) < 0 && errno == EINVAL,
 	      "RING_NEXT giving back too much: EINVAL");
@@ -832,7 +842,7 @@ static void t_map(const struct zsdr_pfb_info *in)
 	while (now() - t0 < 2 && !bad) {
 		if (ioctl(fd, ZSDR_RING_NEXT, &rn) < 0 ||
 		    rn.offset + rn.length > len) {
-			bad = true;
+			bad = 1;
 			break;
 		}
 		if (rn.length > sizeof(pbuf) - pn * 8)
@@ -842,17 +852,17 @@ static void t_map(const struct zsdr_pfb_info *in)
 		rn.release = rn.length;
 		if (rn.offset + rn.length == len)
 			continue;	/* the rest is at the start */
-		n = pfb_parse_bins(3, 64, pw, &gaps, &last);
+		n = pfb_parse_bins(4, 40, pw, &gaps, &last);
 		if (n < 0)
-			bad = true;
+			bad = 1;
 		else
 			frames += n;
 		usleep(5000);
 	}
 	getrusage(RUSAGE_SELF, &ru);
 	CHECK(!bad && gaps == 0 && fabs(frames / 2.0 / in->frame_hz - 1) < 0.03,
-	      "mapped, 2 s of 64 bins: %ld frames (%.0f/s), gaps %ld, CPU %.1f %%",
-	      frames, frames / 2.0, gaps,
+	      "mapped, 2 s of 40 bins: %ld frames (%.0f/s), gaps %ld%s, CPU %.1f %%",
+	      frames, frames / 2.0, gaps, bad ? ", broken" : "",
 	      100 * (cpu_secs(&ru.ru_utime) + cpu_secs(&ru.ru_stime) - cpu0) / 2);
 	munmap((void *)ring, len);
 }
