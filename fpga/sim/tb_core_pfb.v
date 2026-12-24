@@ -78,6 +78,7 @@ module tb_core_pfb;
   `HP_WIRES(rx)
   `HP_WIRES(wf0)
   `HP_WIRES(wf1)
+  `HP_WIRES(cap)
 
   `define HP_CONN(p) \
     .m_axi_``p``_awid(p``_awid), .m_axi_``p``_awaddr(p``_awaddr), .m_axi_``p``_awlen(p``_awlen), \
@@ -114,7 +115,7 @@ module tb_core_pfb;
     .s_axi_arqos(4'd0), .s_axi_arvalid(arvalid), .s_axi_arready(arready),
     .s_axi_rid(rid), .s_axi_rdata(rdata), .s_axi_rresp(rresp), .s_axi_rlast(rlast),
     .s_axi_rvalid(rvalid), .s_axi_rready(rready),
-    `HP_CONN(rx), `HP_CONN(wf0), `HP_CONN(wf1));
+    `HP_CONN(rx), `HP_CONN(wf0), `HP_CONN(wf1), `HP_CONN(cap));
 
   `define HP_MEM(p, seed) \
     axi_mem_slave #(.SEED(seed), .NAME(`"p`")) p``_mem ( \
@@ -125,6 +126,7 @@ module tb_core_pfb;
   `HP_MEM(rx, 11)
   `HP_MEM(wf0, 22)
   `HP_MEM(wf1, 33)
+  `HP_MEM(cap, 44)
 
   // ---------------------------------------------------------------- GP0 BFM
   task gp_write(input [31:0] a, input [31:0] d, input [3:0] s);
@@ -263,7 +265,7 @@ module tb_core_pfb;
       $display("     stamp %0d: seq %0d sample %0d tuner %0d+%0d bins %0d+%0d", i, q, sl, tf, tp, bf, bp);
     end
   endtask
-  real p100, p2;
+  real p100, p2, cx0, cx1, cx2, cxm = 0.0;
   initial begin
     repeat (20) @(posedge adc_clk);
     ps_resetn = 1;
@@ -404,6 +406,39 @@ module tb_core_pfb;
     check("stamp bins counter is the header number",
           w[63:44] == {16'h5042, 4'd1} && w[31:0] + 16 >= st_bpos[2] / BINS_D &&
           w[31:0] < st_bpos[2] / BINS_D + 16, 1);
+
+    // the raw ADC capture: 64 bursts of 64 samples, triggered by software,
+    // 20 bursts after it; the samples in the ring are the ADC's, and its
+    // overflow and level triggers off
+    r32(STS + 32'h78, d); check("capture there, off", d, 32'h1000_0000);
+    w32(32'hb4, 32'd0);
+    w32(32'hb8, {16'd20, 16'd63});
+    w32(32'hbc, 32'd0);
+    r32(CFG + 32'ha0, d); st_q = d;
+    w32(32'ha0, st_q | 32'h8);
+    repeat (6000) @(posedge clk_out);
+    r32(STS + 32'h78, d); check("capture armed, round once", d[31:16], 16'h1005);
+    w32(32'ha0, st_q | 32'h208);
+    w32(32'ha0, st_q | 32'h8);
+    repeat (2500) @(posedge clk_out);
+    r32(STS + 32'h78, d); check("capture done", d[31:16], 16'h1007);
+    r32(STS + 32'h7c, w); check("capture's samples after", w[31:0] >= 20*64 && w[31:0] < 21*64 + 3, 1);
+    // the tone's recursion x[n+1] + x[n-1] = 2 cos(w) x[n] all through
+    nb = 0;
+    for (i = 1; i < 4095; i = i + 1) begin
+      hdr = d[15:0] * 64 + i;
+      cx0 = $signed(cap_mem.mem[((hdr - 1) / 4) % 1024][16 * ((hdr - 1) % 4) +: 16]);
+      cx1 = $signed(cap_mem.mem[(hdr / 4) % 1024][16 * (hdr % 4) +: 16]);
+      cx2 = $signed(cap_mem.mem[((hdr + 1) / 4) % 1024][16 * ((hdr + 1) % 4) +: 16]);
+      cx0 = cx0 + cx2 - 2.0 * $cos(6.283185307179586 * F1 / FS) * cx1;
+      if (cx0 > 2.1 || cx0 < -2.1) nb = nb + 1;
+      if (cx1 > cxm) cxm = cx1;
+    end
+    check("capture: breaks in the tone", nb, 0);
+    check("capture: the tone's peak", cxm > 8180.0 && cxm < 8193.0, 1);
+    w32(32'ha0, st_q);
+    repeat (50) @(posedge clk_out);
+    r32(STS + 32'h78, d); check("capture off", d[17:16], 0);
 
     // the PLL loses its lock and (as the real one may) needs a reset to get
     // it back: counted, locked again, registers and rings going on

@@ -53,9 +53,10 @@ module pfb_tune #(
   localparam integer LS = 9;                    // the phase register, sincos32's 8
 
   // ---------------------------------------------------------------- tuning
-  reg [31:0] lo [0:NU-1];
+  // (small tables: LUT RAM; left to synthesis, 64 users took block RAMs)
+  (* ram_style = "distributed" *) reg [31:0] lo [0:NU-1];
   reg [10:0] bin_r [0:NU-1];
-  reg [31:0] pinc_r [0:NU-1];
+  (* ram_style = "distributed" *) reg [31:0] pinc_r [0:NU-1];
   reg [NU-1:0] en_r = {NU{1'b0}};
   reg [NU-1:0] prst = {NU{1'b0}};               // phase to restart
   integer i;
@@ -167,7 +168,7 @@ module pfb_tune #(
   end
 
   // ---------------------------------------------------------------- mixer
-  reg [31:0] p_r [0:NU-1];
+  (* ram_style = "distributed" *) reg [31:0] p_r [0:NU-1];
   initial for (i = 0; i < NU; i = i + 1) p_r[i] = 32'd0;
   // the user's phase and step read in one clock, the phase stepped and
   // written back in the next (a user comes once a frame, so never in

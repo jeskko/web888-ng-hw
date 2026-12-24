@@ -24,7 +24,7 @@ RTL    := $(wildcard rtl/*.v) rtl/gen/rx_gain_rom.v
 TABLES := rtl/gen/sincos_qw.mem rtl/gen/rx_gain_rom.v rtl/gen/tune_fir.mem rtl/gen/tune_fir_d4.mem rtl/gen/zoom_win.mem
 SIMLIB := sim/models/unisim_models.v sim/axi_mem_slave.v
 
-.PHONY: all tables sim sim-nco sim-core sim-core-pfb sim-core-pfb-hf sim-core-pfb-vhf sim-tune sim-tune-d5 sim-tune-d4 sim-fft sim-split sim-fir sim-chain sim-heal sim-ring sim-zoom pfb pfb_vhf pfb-ooc hf vhf ci clean
+.PHONY: all tables sim sim-nco sim-core sim-core-pfb sim-core-pfb-hf sim-core-pfb-vhf sim-tune sim-tune-d5 sim-tune-d4 sim-fft sim-split sim-fir sim-chain sim-heal sim-ring sim-capture sim-zoom pfb pfb_vhf pfb-ooc hf vhf ci clean
 
 all: sim
 
@@ -33,7 +33,7 @@ tables: $(TABLES)
 $(TABLES) &: scripts/gen_tables.py
 	$(PYTHON) scripts/gen_tables.py
 
-sim: sim-nco sim-core sim-core-pfb sim-tune sim-fft sim-split sim-fir sim-chain sim-heal sim-ring sim-out sim-top sim-zoom
+sim: sim-nco sim-core sim-core-pfb sim-tune sim-fft sim-split sim-fir sim-chain sim-heal sim-ring sim-capture sim-out sim-top sim-zoom
 
 sim/out:
 	mkdir -p $@
@@ -77,6 +77,12 @@ sim-ring: | sim/out
 	$(IVERILOG) -g2012 -Wall -o sim/out/tb_ring.vvp sim/tb_ring.v rtl/axi_ring_writer.v rtl/sync_fifo.v
 	cd sim && $(VVP) -n out/tb_ring.vvp | tee out/tb_ring.log
 	grep -q "tb_ring: PASSED" sim/out/tb_ring.log
+
+# the raw ADC capture, each sample its own number
+sim-capture: | sim/out
+	$(IVERILOG) -g2012 -Wall -o sim/out/tb_capture.vvp sim/tb_capture.v sim/axi_mem_slave.v rtl/adc_capture.v rtl/axi_ring_writer.v rtl/sync_fifo.v
+	cd sim && $(VVP) -n out/tb_capture.vvp | tee out/tb_capture.log
+	grep -q "tb_capture: PASSED" sim/out/tb_capture.log
 
 sim-out: | sim/out
 	$(IVERILOG) -g2012 -Wall -o sim/out/tb_out.vvp sim/tb_out.v rtl/fft/pfb_select.v rtl/fft/pfb_power.v

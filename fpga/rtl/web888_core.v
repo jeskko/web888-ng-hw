@@ -9,6 +9,7 @@
 //   m_axi_rx   -> PS S_AXI_HP0  (12-channel RX ring)
 //   m_axi_wf0  -> PS S_AXI_HP1  (waterfall 0 ring)
 //   m_axi_wf1  -> PS S_AXI_HP2  (waterfall 1 ring)
+//   m_axi_cap  -> PS S_AXI_HP3  (PFB: the raw ADC capture's ring)
 // Everything runs in the ADC clock domain; clk_out also clocks the PS AXI
 // ports (same as the vendor design).
 //
@@ -25,6 +26,9 @@
 // ({enable, high 16 bits}; users from 32 on 64 words further up, at
 // 128 + 2u), its ring through the stock RX registers and
 // status on m_axi_wf1 (HP2), its interrupt in RX's place (irq 2).
+//
+// The channelizer build can also keep the raw ADC samples around an event
+// (adc_capture, docs/channelizer.md §3.11), its ring on m_axi_cap (HP3).
 //
 // PFB_VHF = 1: the channelizer for the VHF clock, 98.304 MHz (the stock
 // airband profile 0; undersampled, 98.304..147.456 MHz in the third
@@ -67,7 +71,7 @@ module web888_core #(
   // PS clock FCLK_CLK0 (liveness bits only)
   input  wire        fclk,
   (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 clk_out CLK" *)
-  (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axi:m_axi_rx:m_axi_wf0:m_axi_wf1, FREQ_HZ 122880000" *)
+  (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axi:m_axi_rx:m_axi_wf0:m_axi_wf1:m_axi_cap, FREQ_HZ 122880000" *)
   output wire        clk_out,
   (* X_INTERFACE_INFO = "xilinx.com:signal:interrupt:1.0 irq INTERRUPT" *)
   (* X_INTERFACE_PARAMETER = "SENSITIVITY EDGE_RISING, PortWidth 4" *)
@@ -115,7 +119,7 @@ module web888_core #(
   output wire        s_axi_rvalid,
   input  wire        s_axi_rready,
 
-  // AXI3 masters (HP0..2)
+  // AXI3 masters (HP0..3)
   output wire [5:0] m_axi_rx_awid,
   output wire [31:0] m_axi_rx_awaddr,
   output wire [3:0] m_axi_rx_awlen,
@@ -229,7 +233,45 @@ module web888_core #(
   input  wire [63:0] m_axi_wf1_rdata,
   input  wire [1:0] m_axi_wf1_rresp,
   input  wire m_axi_wf1_rlast,
-  input  wire m_axi_wf1_rvalid
+  input  wire m_axi_wf1_rvalid,
+  output wire [5:0] m_axi_cap_awid,
+  output wire [31:0] m_axi_cap_awaddr,
+  output wire [3:0] m_axi_cap_awlen,
+  output wire [2:0] m_axi_cap_awsize,
+  output wire [1:0] m_axi_cap_awburst,
+  output wire [1:0] m_axi_cap_awlock,
+  output wire [3:0] m_axi_cap_awcache,
+  output wire [2:0] m_axi_cap_awprot,
+  output wire [3:0] m_axi_cap_awqos,
+  output wire m_axi_cap_awvalid,
+  output wire [5:0] m_axi_cap_wid,
+  output wire [63:0] m_axi_cap_wdata,
+  output wire [7:0] m_axi_cap_wstrb,
+  output wire m_axi_cap_wlast,
+  output wire m_axi_cap_wvalid,
+  output wire m_axi_cap_bready,
+  output wire [5:0] m_axi_cap_arid,
+  output wire [31:0] m_axi_cap_araddr,
+  output wire [3:0] m_axi_cap_arlen,
+  output wire [2:0] m_axi_cap_arsize,
+  output wire [1:0] m_axi_cap_arburst,
+  output wire [1:0] m_axi_cap_arlock,
+  output wire [3:0] m_axi_cap_arcache,
+  output wire [2:0] m_axi_cap_arprot,
+  output wire [3:0] m_axi_cap_arqos,
+  output wire m_axi_cap_arvalid,
+  output wire m_axi_cap_rready,
+  input  wire m_axi_cap_awready,
+  input  wire m_axi_cap_wready,
+  input  wire [5:0] m_axi_cap_bid,
+  input  wire [1:0] m_axi_cap_bresp,
+  input  wire m_axi_cap_bvalid,
+  input  wire m_axi_cap_arready,
+  input  wire [5:0] m_axi_cap_rid,
+  input  wire [63:0] m_axi_cap_rdata,
+  input  wire [1:0] m_axi_cap_rresp,
+  input  wire m_axi_cap_rlast,
+  input  wire m_axi_cap_rvalid
 );
 
   // ---------------------------------------------------------------- clock/reset
@@ -276,6 +318,7 @@ module web888_core #(
   (* IOB = "TRUE" *) reg        ofl_iob;
   reg signed [15:0] adc;
   reg               adc_ovf;
+  reg        [63:0] sample_count;      // adc's number (the monitors, below)
   always @(posedge clk) begin
     adc_iob <= adc_dat_a_i;
     ofl_iob <= adc_ofl_i;
@@ -284,10 +327,10 @@ module web888_core #(
   end
 
   // ---------------------------------------------------------------- registers
-  localparam integer CFG_WORDS = PFB ? 45 : 40;
+  localparam integer CFG_WORDS = PFB ? 48 : 40;
   // both builds: the PPS stamp at 0x5c..0x74 (the RX build's 0x40..0x58
-  // read 0)
-  localparam integer STS_WORDS = 30;
+  // and the capture's 0x78..0x84 read 0)
+  localparam integer STS_WORDS = 34;
   wire [CFG_WORDS*32-1:0] cfg;
   wire [STS_WORDS*32-1:0] sts;
 
@@ -361,12 +404,15 @@ module web888_core #(
   wire [4:0]  zoom_free;
   wire [15:0] zoom_done;
   wire        zoom_ovf, zoom_bad;
+  wire [31:0] cap_status, cap_after;
+  wire [63:0] cap_end;
 
   generate if (PFB == 0) begin : ddc
   assign {pfb_bins_ptr, pfb_power_ptr, pfb_bins_done, pfb_power_done, pfb_trunc,
           pfb_bins_ovf, pfb_bins_berr, pfb_power_ovf, pfb_power_berr, pfb_gen,
           pfb_bins_frames, pfb_bins_drops, pfb_power_lines, pfb_power_drops,
-          pfb_bins_number, zoom_free, zoom_done, zoom_ovf, zoom_bad} = 0;
+          pfb_bins_number, zoom_free, zoom_done, zoom_ovf, zoom_bad,
+          cap_status, cap_after, cap_end} = 0;
 
   // ---------------------------------------------------------------- RX
   wire        rx_wv;
@@ -526,6 +572,17 @@ module web888_core #(
     .m_axi_rresp(m_axi_wf1_rresp),
     .m_axi_rlast(m_axi_wf1_rlast),
     .m_axi_rvalid(m_axi_wf1_rvalid));
+
+  // HP3 idle
+  assign {m_axi_cap_awid, m_axi_cap_awaddr, m_axi_cap_awlen, m_axi_cap_awsize,
+          m_axi_cap_awburst, m_axi_cap_awlock, m_axi_cap_awcache,
+          m_axi_cap_awprot, m_axi_cap_awqos, m_axi_cap_awvalid, m_axi_cap_wid,
+          m_axi_cap_wdata, m_axi_cap_wstrb, m_axi_cap_wlast, m_axi_cap_wvalid,
+          m_axi_cap_arid, m_axi_cap_araddr, m_axi_cap_arlen, m_axi_cap_arsize,
+          m_axi_cap_arburst, m_axi_cap_arlock, m_axi_cap_arcache,
+          m_axi_cap_arprot, m_axi_cap_arqos, m_axi_cap_arvalid} = 0;
+  assign m_axi_cap_bready = 1'b1;
+  assign m_axi_cap_rready = 1'b1;
 
   end else begin : pfb
   // ---------------------------------------------------------------- channelizer
@@ -721,6 +778,62 @@ module web888_core #(
   assign m_axi_wf1_bready = 1'b1;
   assign m_axi_wf1_rready = 1'b1;
   end
+
+  // ---- the raw ADC capture, on HP3
+  wire [1:0]  cap_state;
+  wire        cap_full, cap_broken, cap_berr;
+  wire [15:0] cap_at;
+  adc_capture cap (
+    .clk(clk), .rst(rst), .dp_rst(lock_sync[3]), .adc(adc), .adc_ovf(adc_ovf),
+    .sample_count(sample_count),
+    .enable(pfb_ctrl[3]), .on_ovf(pfb_ctrl[8]), .now(pfb_ctrl[9]),
+    .level(cfg[47*32 +: 16]),                           // 0xbc
+    .post(cfg[46*32+16 +: 16]),                         // 0xba
+    .base_addr(cfg[45*32 +: 32]),                       // 0xb4
+    .len_m1(cfg[46*32 +: 16]),                          // 0xb8
+    .state(cap_state), .full(cap_full), .broken(cap_broken), .bresp_err(cap_berr),
+    .at(cap_at), .end_sample(cap_end), .after(cap_after),
+    .m_axi_awid(m_axi_cap_awid),
+    .m_axi_awaddr(m_axi_cap_awaddr),
+    .m_axi_awlen(m_axi_cap_awlen),
+    .m_axi_awsize(m_axi_cap_awsize),
+    .m_axi_awburst(m_axi_cap_awburst),
+    .m_axi_awlock(m_axi_cap_awlock),
+    .m_axi_awcache(m_axi_cap_awcache),
+    .m_axi_awprot(m_axi_cap_awprot),
+    .m_axi_awqos(m_axi_cap_awqos),
+    .m_axi_awvalid(m_axi_cap_awvalid),
+    .m_axi_wid(m_axi_cap_wid),
+    .m_axi_wdata(m_axi_cap_wdata),
+    .m_axi_wstrb(m_axi_cap_wstrb),
+    .m_axi_wlast(m_axi_cap_wlast),
+    .m_axi_wvalid(m_axi_cap_wvalid),
+    .m_axi_bready(m_axi_cap_bready),
+    .m_axi_arid(m_axi_cap_arid),
+    .m_axi_araddr(m_axi_cap_araddr),
+    .m_axi_arlen(m_axi_cap_arlen),
+    .m_axi_arsize(m_axi_cap_arsize),
+    .m_axi_arburst(m_axi_cap_arburst),
+    .m_axi_arlock(m_axi_cap_arlock),
+    .m_axi_arcache(m_axi_cap_arcache),
+    .m_axi_arprot(m_axi_cap_arprot),
+    .m_axi_arqos(m_axi_cap_arqos),
+    .m_axi_arvalid(m_axi_cap_arvalid),
+    .m_axi_rready(m_axi_cap_rready),
+    .m_axi_awready(m_axi_cap_awready),
+    .m_axi_wready(m_axi_cap_wready),
+    .m_axi_bid(m_axi_cap_bid),
+    .m_axi_bresp(m_axi_cap_bresp),
+    .m_axi_bvalid(m_axi_cap_bvalid),
+    .m_axi_arready(m_axi_cap_arready),
+    .m_axi_rid(m_axi_cap_rid),
+    .m_axi_rdata(m_axi_cap_rdata),
+    .m_axi_rresp(m_axi_cap_rresp),
+    .m_axi_rlast(m_axi_cap_rlast),
+    .m_axi_rvalid(m_axi_cap_rvalid));
+  // [31:28] 1 = present, 20 write error, 19 broken, 18 the ring full,
+  // [17:16] state, [15:0] the ring's next burst
+  assign cap_status = {4'd1, 7'd0, cap_berr, cap_broken, cap_full, cap_state, cap_at};
   end endgenerate
 
   // ---------------------------------------------------------------- PPS
@@ -762,7 +875,6 @@ module web888_core #(
   reg [31:0] ovf_count;
   reg [15:0] peak, peak_hold;
   reg [23:0] peak_win;
-  reg [63:0] sample_count;
   wire [15:0] adc_abs = adc[15] ? ~adc : adc;
   always @(posedge clk) begin
     if (rst_dp) begin
@@ -849,6 +961,11 @@ module web888_core #(
   assign sts[27*32 +: 32] = stamp_phase[31:0];                      // 0x6c
   assign sts[28*32 +: 32] = PFB ? stamp_frames[63:32] : 32'd0;      // 0x70
   assign sts[29*32 +: 32] = PFB ? stamp_phase[63:32] : 32'd0;       // 0x74
+
+  // the raw ADC capture (0 in the RX build)
+  assign sts[30*32 +: 32] = cap_status;                             // 0x78
+  assign sts[31*32 +: 32] = cap_after;                              // 0x7c
+  assign sts[32*32 +: 64] = cap_end;                                // 0x80, 0x84
 
   // ---------------------------------------------------------------- outputs
   reg [8:0] gpio_r;

@@ -73,6 +73,7 @@ module tb_core;
   `HP_WIRES(rx)
   `HP_WIRES(wf0)
   `HP_WIRES(wf1)
+  `HP_WIRES(cap)
 
   `define HP_CONN(p) \
     .m_axi_``p``_awid(p``_awid), .m_axi_``p``_awaddr(p``_awaddr), .m_axi_``p``_awlen(p``_awlen), \
@@ -104,7 +105,7 @@ module tb_core;
     .s_axi_arqos(4'd0), .s_axi_arvalid(arvalid), .s_axi_arready(arready),
     .s_axi_rid(rid), .s_axi_rdata(rdata), .s_axi_rresp(rresp), .s_axi_rlast(rlast),
     .s_axi_rvalid(rvalid), .s_axi_rready(rready),
-    `HP_CONN(rx), `HP_CONN(wf0), `HP_CONN(wf1));
+    `HP_CONN(rx), `HP_CONN(wf0), `HP_CONN(wf1), `HP_CONN(cap));
 
   `define HP_MEM(p, seed) \
     axi_mem_slave #(.SEED(seed), .NAME(`"p`")) p``_mem ( \
@@ -115,6 +116,7 @@ module tb_core;
   `HP_MEM(rx, 11)
   `HP_MEM(wf0, 22)
   `HP_MEM(wf1, 33)
+  `HP_MEM(cap, 44)
 
   // ---------------------------------------------------------------- GP0 BFM
   task gp_write(input [31:0] a, input [31:0] d, input [3:0] s);

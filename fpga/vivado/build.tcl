@@ -69,7 +69,9 @@ puts $tf "set_property BITSTREAM.GENERAL.COMPRESS TRUE \[current_design\]"
 # the channelizers' signature (web888_core: 64 tuner users) in the .bit
 # file's header, for the emulator (emu/scripts/bitsigs.py)
 if {$pfb} {
-  puts $tf "set_property BITSTREAM.CONFIG.USERID [expr {$pfb_vhf ? "0x0E5D4110" : "0x0E5D4010"}] \[current_design\]"
+  # (not through expr, which makes a decimal number of it)
+  if {$pfb_vhf} { set sig 0x0E5D4110 } else { set sig 0x0E5D4010 }
+  puts $tf "set_property BITSTREAM.CONFIG.USERID $sig \[current_design\]"
 }
 close $tf
 add_files -fileset constrs_1 [list [file join $root constraints web888.xdc] [file join $build timing.xdc]]
@@ -84,6 +86,7 @@ set_property -dict [list \
   CONFIG.PCW_USE_S_AXI_HP0 {1} CONFIG.PCW_S_AXI_HP0_DATA_WIDTH {64} \
   CONFIG.PCW_USE_S_AXI_HP1 {1} CONFIG.PCW_S_AXI_HP1_DATA_WIDTH {64} \
   CONFIG.PCW_USE_S_AXI_HP2 {1} CONFIG.PCW_S_AXI_HP2_DATA_WIDTH {64} \
+  CONFIG.PCW_USE_S_AXI_HP3 {1} CONFIG.PCW_S_AXI_HP3_DATA_WIDTH {64} \
   CONFIG.PCW_USE_FABRIC_INTERRUPT {1} CONFIG.PCW_IRQ_F2P_INTR {1} \
   CONFIG.PCW_GPIO_EMIO_GPIO_ENABLE {1} CONFIG.PCW_GPIO_EMIO_GPIO_IO {8} \
   CONFIG.PCW_EN_RST0_PORT {1} CONFIG.PCW_EN_CLK0_PORT {1} \
@@ -107,10 +110,12 @@ connect_bd_intf_net [get_bd_intf_pins ps_0/M_AXI_GP0] [get_bd_intf_pins core_0/s
 connect_bd_intf_net [get_bd_intf_pins core_0/m_axi_rx]  [get_bd_intf_pins ps_0/S_AXI_HP0]
 connect_bd_intf_net [get_bd_intf_pins core_0/m_axi_wf0] [get_bd_intf_pins ps_0/S_AXI_HP1]
 connect_bd_intf_net [get_bd_intf_pins core_0/m_axi_wf1] [get_bd_intf_pins ps_0/S_AXI_HP2]
+connect_bd_intf_net [get_bd_intf_pins core_0/m_axi_cap] [get_bd_intf_pins ps_0/S_AXI_HP3]
 
 connect_bd_net [get_bd_pins core_0/clk_out] \
   [get_bd_pins ps_0/M_AXI_GP0_ACLK] [get_bd_pins ps_0/S_AXI_HP0_ACLK] \
-  [get_bd_pins ps_0/S_AXI_HP1_ACLK] [get_bd_pins ps_0/S_AXI_HP2_ACLK]
+  [get_bd_pins ps_0/S_AXI_HP1_ACLK] [get_bd_pins ps_0/S_AXI_HP2_ACLK] \
+  [get_bd_pins ps_0/S_AXI_HP3_ACLK]
 connect_bd_net [get_bd_pins ps_0/FCLK_RESET0_N] [get_bd_pins core_0/ps_resetn]
 connect_bd_net [get_bd_pins core_0/irq]      [get_bd_pins ps_0/IRQ_F2P]
 connect_bd_net [get_bd_pins core_0/emio_gpio] [get_bd_pins ps_0/GPIO_I]
