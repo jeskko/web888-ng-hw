@@ -44,7 +44,7 @@
  * wrong one doesn't show here.
  */
 #define PFB_LATENCY     2048
-#define TUNE_LATENCY    (32 * TUNE_TAPS + 32 + 16)
+#define TUNE_LATENCY(p) ((p)->users * TUNE_TAPS + (p)->users + 16)
 
 #define PCTRL_BINS      (1 << 0)
 #define PCTRL_POWER     (1 << 1)
@@ -299,7 +299,7 @@ static uint64_t tune_frames_at(const Web888Pfb *p, uint64_t clk)
 {
     uint64_t c = clk - p->clk0;
     uint64_t first = (uint64_t)(p->dec - 1) * PFB_D + PFB_LATENCY +
-                     TUNE_LATENCY;
+                     TUNE_LATENCY(p);
 
     return c < first ? 0 : (c - first) / ((uint64_t)p->dec * PFB_D) + 1;
 }
@@ -708,7 +708,7 @@ static uint32_t tune_produce(Web888PLState *s, uint64_t clk)
     Web888Pfb *p = &s->pfb;
     Web888Stream *st = &s->rx;
     uint64_t end = tune_frames_at(p, clk), q = p->tune_next;
-    uint64_t fit = (uint64_t)st->nbursts * BURST / (8 * WEB888_PFB_USERS);
+    uint64_t fit = (uint64_t)st->nbursts * BURST / (8 * p->users);
     double sigma = noise_sigma(s, s->fs / (PFB_D * p->dec), RX_SINE_FS);
     uint32_t bursts = 0;
 
@@ -720,8 +720,8 @@ static uint32_t tune_produce(Web888PLState *s, uint64_t clk)
     while (q < end) {
         int n = MIN(end - q, TUNE_BLOCK);
 
-        memset(p->buf, 0, n * 8 * WEB888_PFB_USERS);
-        for (int v = 0; v < WEB888_PFB_USERS; v++) {
+        memset(p->buf, 0, n * 8 * p->users);
+        for (int v = 0; v < p->users; v++) {
             Web888PfbUser *u = &p->user[v];
             uint32_t r = rng_next(s) >> 40;
             uint64_t m = q * p->dec + p->dec - 1;       /* its last frame */
@@ -764,13 +764,13 @@ static uint32_t tune_produce(Web888PLState *s, uint64_t clk)
                 }
             }
             for (int i = 0; i < n; i++) {
-                uint8_t *b = p->buf + 8 * (i * WEB888_PFB_USERS + v);
+                uint8_t *b = p->buf + 8 * (i * p->users + v);
 
                 put32(b, q32(z[i][0]));
                 put32(b + 4, q32(z[i][1]));
             }
         }
-        bursts += stream_put(st, p->buf, n * 8 * WEB888_PFB_USERS);
+        bursts += stream_put(st, p->buf, n * 8 * p->users);
         st->frames += n;
         q += n;
     }
@@ -857,6 +857,7 @@ static void pfb_reset(Web888PLState *s, uint64_t clk)
     p->on = SIG_PFB(s->sig) == 1 && s->sig >> 16 == SIG_OPEN;
     p->vhf = (s->sig >> 8 & 15) == 1;
     p->dec = p->vhf ? 4 : 5;
+    p->users = MIN((s->sig >> 8 & 0xf0) | (s->sig & 0xf), WEB888_PFB_USERS);
     p->clk0 = clk;
 }
 
@@ -904,8 +905,14 @@ static void ev_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     pl_update(s);
     if (w < EV_TUNE) {
         p->mask[p->bank ^ 1][w] = val;
-    } else if (w < EV_TUNE + 2 * WEB888_PFB_USERS) {
-        Web888PfbUser *u = &p->user[(w - EV_TUNE) / 2];
+    } else if (w < 256 && (w & EV_TUNE)) {
+        /* users 0..31 at words 64..127, 32..63 at 192..255 */
+        int v = (w >> 7) * 32 + (w % 64) / 2;
+        Web888PfbUser *u = &p->user[v];
+
+        if (v >= p->users) {
+            return;
+        }
 
         if (w & 1) {
             /* commits, and the phase starts over */

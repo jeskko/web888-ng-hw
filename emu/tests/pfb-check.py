@@ -33,14 +33,14 @@ BINS = [0, 332, 333, 334, 335, 700]
 SCENES = {
     # two tones 1.5 kHz apart in bin 334, one between two bins, one whose
     # negative frequency is in bin 0 too, a weak one
-    "hf": (122.88e6, 0x0E5D2010, 5,
+    "hf": (122.88e6, 0x0E5D4010, 5,
            [(10020500, -20), (10022000, -30), (10008000, -10), (20000, -26),
             (21001000, -60)]),
     # the same by undersampling: fs + 8.016 MHz ...
-    "vhf": (98.304e6, 0x0E5D2110, 4,
+    "vhf": (98.304e6, 0x0E5D4110, 4,
             [(106320400, -20), (106321600, -30), (106311000, -10),
              (98320000, -26), (115104800, -60)]),
-    "noise": (122.88e6, 0x0E5D2010, 5, []),
+    "noise": (122.88e6, 0x0E5D4010, 5, []),
 }
 NOISE = -140    # dBFS/Hz
 fails = 0
@@ -247,16 +247,25 @@ def verify(name, out, dumps):
         else:
             lv = 10 * np.log10(pts.mean() / np.sum(wn ** 2) / (fs / D))
             print(f"zoom {tag}: noise {lv:.2f} dBFS/Hz")
-            check(f"zoom {tag}: noise level", abs(lv - NOISE) < .5)
+            # four sigma of a mean of |X|^2 (the window's neighbours alike)
+            tol = 4 * 4.34 * (2 / len(pts)) ** .5
+            check(f"zoom {tag}: noise level", abs(lv - NOISE) < tol)
 
     # ---- the tuner
-    y = iq(np.frombuffer(dumps["tune"], "<u8").copy()).reshape(-1, 32)
+    y = iq(np.frombuffer(dumps["tune"], "<u8").copy()).reshape(-1, 64)
     fir = mem("tune_fir.mem" if dec == 5 else "tune_fir_d4.mem", 18)
     fir = np.concatenate([fir, fir[::-1]]) if len(fir) == 60 else fir
     fir = fir / fir.sum()
     incs = [int(f * 2.0 ** 48 / 122880000 + .5)
             for f in (10019000, 10024000, 21000000)]
-    check("tuner: users 3 and up are off", not np.any(y[:, 3:]))
+    on = [0, 1, 2, 40]
+    check("tuner: the other users are off",
+          not np.any(np.delete(y, on, axis=1)))
+    # user 40, in the second block of words, is tuned as user 0
+    if tones:
+        a = np.vdot(y[40:, 40], y[40:, 0])
+        d = np.max(np.abs(y[40:, 0] - a / abs(a) * y[40:, 40]))
+        check("tuner: user 40 as user 0", d < 10 ** (-90 / 20))
     for u, inc in enumerate(incs):
         k = (inc + (1 << 35)) >> 36
         if not tones:
@@ -273,14 +282,14 @@ def verify(name, out, dumps):
         full = np.convolve(turned, fir)
         i = np.arange(40, 440)
         best = (9, 0)
-        for o in range(0, 3 * dec):
+        for o in range(-3 * dec, 3 * dec):
             r = full[o + dec * i]
             a = np.vdot(r, y[i, u])
             a /= abs(a)
             best = min(best, (np.max(np.abs(y[i, u] - a * r)), o))
         top = np.max(np.abs(y[i, u]))
         print(f"tuner: user {u} up to {db(top):.1f} dBFS, off by "
-              f"{db(best[0]):.1f} dBFS (frame +{best[1]})")
+              f"{db(best[0]):.1f} dBFS (frame {best[1]:+d})")
         check(f"tuner: user {u} is its bin turned and filtered",
               best[0] < 10 ** (-90 / 20) and top > 10 ** (-70 / 20))
 

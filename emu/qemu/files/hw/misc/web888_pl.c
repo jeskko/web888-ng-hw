@@ -582,7 +582,7 @@ static void pps_stamp(Web888PLState *s, uint64_t clk)
             /* (moved last at the q-th output: its clock) */
             f = q - p->tune_first;
             ph = f ? clk - p->clk0 - (q * step - PFB_D + PFB_LATENCY +
-                                      TUNE_LATENCY) : clk - p->rx_on;
+                                      TUNE_LATENCY(p)) : clk - p->rx_on;
         } else {
             f = (clk - s->rx.t0) / s->rx.decim;
             ph = (clk - s->rx.t0) % s->rx.decim;

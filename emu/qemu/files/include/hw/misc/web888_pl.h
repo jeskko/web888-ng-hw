@@ -33,7 +33,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Web888PLState, WEB888_PL)
 /* the channelizer build (web888_pfb.c.inc) */
 #define WEB888_PFB_BINS   2048
 #define WEB888_PFB_SEL    64        /* bins a frame carries at most */
-#define WEB888_PFB_USERS  32        /* the tuner's */
+#define WEB888_PFB_USERS  64        /* the tuner's, at most */
 #define WEB888_PFB_QUEUE  16        /* zoom jobs */
 #define PFB_MAX_LINES     256
 #define PFB_USER_LINES    32
@@ -138,6 +138,7 @@ typedef struct Web888Pfb {
     bool on;                /* the loaded bitstream is a channelizer */
     bool vhf;
     unsigned dec;           /* the tuner's */
+    int users;
     uint64_t clk0;          /* ADC clock of the configuration */
 
     double sigma;           /* noise a bin's component (full scale 1) */

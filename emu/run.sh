@@ -16,7 +16,7 @@
 #                            nor, jtag (U-Boot picks its environment by it)
 #   --stock-sig              report the stock HF signature 0xAA55020C
 #   --sig 0xHEX              any signature (low nibble = RX channels;
-#                            0x0E5D2010 the channelizer, 0x0E5D2110 the VHF
+#                            0x0E5D4010 the channelizer, 0x0E5D4110 the VHF
 #                            one, with --scene frequencies as at the antenna)
 #   --bits FILE.bit,...      the FPGA is the build the guest loads: these
 #                            web888-ng-hw bitstreams are recognised

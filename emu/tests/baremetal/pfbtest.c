@@ -15,8 +15,10 @@
 
 static void user(int u, uint64_t inc, int on)
 {
-    R32(EV + 4 * (64 + 2 * u)) = (uint32_t)inc;
-    R32(EV + 4 * (65 + 2 * u)) = (uint32_t)(inc >> 32 & 0xffff) |
+    int w = (u < 32 ? 64 : 128) + 2 * u;
+
+    R32(EV + 4 * w) = (uint32_t)inc;
+    R32(EV + 4 * (w + 1)) = (uint32_t)(inc >> 32 & 0xffff) |
                                  (uint32_t)on << 31;
 }
 
@@ -45,8 +47,8 @@ int main(void)
     puts_("signature ");
     hex(sig);
     puts_("\n");
-    check("a channelizer with 32 tuner users",
-          sig == 0x0E5D2010 || sig == 0x0E5D2110);
+    check("a channelizer with 64 tuner users",
+          sig == 0x0E5D4010 || sig == 0x0E5D4110);
     int vhf = (sig >> 8 & 15) == 1;
 
     /* the frames count before anything runs; the counters too */
@@ -76,6 +78,7 @@ int main(void)
     user(1, nco(10024000), 1);
     user(2, nco(21000000), 1);
     user(3, nco(10019000), 0);
+    user(40, nco(10019000), 1);
     R32(CFG + 0x8C) = TUNE_RING;
     R16(CFG + 0x90) = BURSTS;
     R16(CFG + 0x00) = 0x0081;           /* RX and the PPS */

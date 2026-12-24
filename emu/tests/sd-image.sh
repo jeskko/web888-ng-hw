@@ -307,7 +307,8 @@ with open(sys.argv[1], "ab") as f:
 	wait $rxpid 2> /dev/null || true
 fi
 # the receiver and the clocks
-sig=0x0e5d2010
+# (0x0e5d2010 before 2026-12-24: 32 tuner users)
+sig='0x0e5d[24]010'
 [ "${STANDARD:-0}" = 1 ] && sig=0x0e5d020c
 check "the FPGA is the build web888d loaded ($sig)" grep -q "web888-pl: bitstream .*: signature $sig" <<< "$("$VM" log)"
 check "GPS: chrony takes it" on 'for i in $(seq 120); do chronyc -n sources | grep -q "^#[-*+] GPS" && exit 0; sleep 1; done; exit 1'
