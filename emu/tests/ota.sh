@@ -62,11 +62,27 @@ slot_debugfs() { # slot_debugfs PARTNO < commands
 	rm -f "$W/slot.ext4"
 }
 
+# the FPGA is the build each system loads: the image's and the bundle's
+# bitstreams (an update may bring another tuner with its driver)
+bits_of() { # bits_of ROOT.ext4 DIR
+	mkdir -p "$2"
+	for b in websdr_hf websdr_pfb; do
+		debugfs -R "dump /usr/share/web888/$b.bit $2/$b.bit" "$1" > /dev/null 2>&1
+		[ -s "$2/$b.bit" ] || { echo "no $b.bit in $1" >&2; exit 1; }
+	done
+}
+sig_of() { "$EMU/scripts/bitsigs.py" "$1" | sed 's/.*=//' | tr A-F a-f; }
+rm -rf "$W/bundle"
+unsquashfs -q -n -d "$W/bundle" "$BUNDLE" 'web888-image-*.ext4' > /dev/null
+bits_of "$W"/bundle/*.ext4 "$W/new"
+rm -rf "$W/bundle"
+
 # both slots get the emulator's DT; slot B a marker the update must remove
 for p in 2 3; do
 	read -r start size < <(part $p)
 	dd if="$IMG" of="$W/slot.ext4" bs=512 skip="$start" count="$size" status=none
 	debugfs -R "dump /boot/zynq-web888.dtb $W/board.dtb" "$W/slot.ext4" > /dev/null 2>&1
+	[ $p = 2 ] && bits_of "$W/slot.ext4" "$W/old"
 	rm -f "$W/slot.ext4"
 	[ -s "$W/board.dtb" ] || { echo "no /boot/zynq-web888.dtb in partition $p" >&2; exit 1; }
 	"$EMU/scripts/emu-dtb.sh" "$W/board.dtb" "$W/emu.dtb"
@@ -85,7 +101,7 @@ ssh-keygen -q -t ed25519 -N '' -C ota-test -f "$W/key"
 SSH=(ssh -q -p $SSH_PORT -i "$W/key" -o StrictHostKeyChecking=no
 	-o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 root@127.0.0.1)
 on() { "${SSH[@]}" "$@"; }
-# right after an install the guest is busy and may drop a connection
+# right after an install or a boot the guest is busy and may drop a connection
 # (ssh's own failure: 255): again then; stdin from $1 (or /dev/null)
 on_again() { # on_again STDIN_FILE COMMAND
 	local rc
@@ -100,6 +116,8 @@ on_again() { # on_again STDIN_FILE COMMAND
 
 boot() { # boot WAIT_REGEX SECS
 	"$VM" start --bootrom --boot-mode sd --sd "$IMG" --mac $MAC --log \
+		--bits "$W/old/websdr_hf.bit,$W/old/websdr_pfb.bit,$W/new/websdr_pfb.bit" \
+		--scene 14074000:-40:1000:0.5,7001000:-40 \
 		--ssh-port $SSH_PORT --web-port $WEB_PORT --hpsdr-port 21125
 	"$VM" wait "$1" "$2"
 }
@@ -215,7 +233,17 @@ printf '%s\r\n' "hostname = ota888" "admin_password = test-password-1" \
 echo "== 1. update slot B from slot A"
 boot 'login:' 900 || bad "no login prompt"
 wait_ssh || bad "no SSH"
-check "root slot A" on 'grep -q rauc.slot=A /proc/cmdline'
+fpga_is() { # fpga_is DIR: web888d has loaded that system's channelizer
+	local sig
+	sig=$(sig_of "$W/$1/websdr_pfb.bit")
+	for _ in $(seq 60); do
+		"$VM" log | grep "web888-pl: bitstream" | tail -n 1 | grep "signature $sig" > /dev/null && return 0
+		sleep 1
+	done
+	return 1
+}
+check "the FPGA is the image's build ($(sig_of "$W/old/websdr_pfb.bit"))" fpga_is old
+check "root slot A" on_again /dev/null 'grep -q rauc.slot=A /proc/cmdline'
 check "rauc knows the system" on 'rauc status | grep -q "Compatible: *web888"'
 check "rauc: booted from A" on 'rauc status | grep -q "Booted from: *rootfs.0 (A)"'
 on "rauc install $URL" > "$W/install1.log" 2>&1 || true
@@ -228,9 +256,17 @@ on reboot 2> /dev/null || true
 wait_since 'web888: slot B' 600 || bad "U-Boot didn't choose slot B"
 wait_since 'login:' 900 || bad "no login prompt on slot B"
 wait_ssh || bad "no SSH on slot B"
-check "root slot B" on 'grep -q rauc.slot=B /proc/cmdline'
+check "root slot B" on_again /dev/null 'grep -q rauc.slot=B /proc/cmdline'
 check "slot B is the new system (no marker)" on '! test -e /ota-test-marker'
 check "web888d running on B" on 'systemctl is-active web888d'
+check "the FPGA is the bundle's build ($(sig_of "$W/new/websdr_pfb.bit"))" fpga_is new
+if python3 -c 'import numpy, websocket' 2> /dev/null; then
+	python3 "$EMU/tests/kiwi-check.py" --port $WEB_PORT --freq 14074 --tone 1000 --secs 5 \
+		--expect-wf 7001,14074 > "$W/kiwi.log" 2>&1 && r=0 || r=1
+	check "the receiver on B: audio tone and waterfall carriers" test $r = 0
+else
+	echo "skip: receiver check (python3 numpy, websocket-client)"
+fi
 boot_ok_done || bad "web888-boot-ok didn't finish on B"
 check "slot B marked good (tries 3)" test "$(env_of BOOT_B_LEFT)" = 3
 check "rauc: B good" on 'rauc status --detailed | tr -d "\033" | sed "s/\[[0-9;]*m//g" | grep -A4 "\[rootfs.1\]" | grep -q "boot status: good"'
@@ -246,7 +282,7 @@ boot 'login:' 900 || bad "no login prompt after the power cut"
 wait_ssh || bad "no SSH after the power cut"
 log=$("$VM" log)
 check "U-Boot still chose B" grep -q 'web888: slot B' <<< "$log"
-check "root slot B after the power cut" on 'grep -q rauc.slot=B /proc/cmdline'
+check "root slot B after the power cut" on_again /dev/null 'grep -q rauc.slot=B /proc/cmdline'
 # RAUC took A out of the boot order when the install began: half
 # written, it is never tried
 check "slot A out of the boot order" test "$(env_of BOOT_ORDER)" = "B"
@@ -265,7 +301,7 @@ log=$(since)
 check "slot A failed until out of tries" grep -q 'web888: slot A did not boot' <<< "$log"
 check "slot A not booted" test "$(grep -c 'web888: slot A did not boot' <<< "$log")" -ge 3
 wait_ssh || bad "no SSH back on slot B"
-check "root slot B again" on 'grep -q rauc.slot=B /proc/cmdline'
+check "root slot B again" on_again /dev/null 'grep -q rauc.slot=B /proc/cmdline'
 check "A has no tries left" test "$(env_of BOOT_A_LEFT)" = 0
 
 echo "== 4. a bad update: web888d fails on slot A, back to B"
@@ -282,7 +318,7 @@ wait_since 'web888: slot A' 600 || bad "U-Boot didn't choose slot A"
 wait_since 'login:' 900 || bad "no login prompt on slot A"
 wait_since 'web888: slot B' 900 || bad "slot A didn't reboot by itself"
 wait_ssh || bad "no SSH back on slot B"
-check "root slot B again" on 'grep -q rauc.slot=B /proc/cmdline'
+check "root slot B again" on_again /dev/null 'grep -q rauc.slot=B /proc/cmdline'
 check "web888d running on B" on 'systemctl is-active web888d'
 check "A has no tries left" test "$(env_of BOOT_A_LEFT)" = 0
 cut_power

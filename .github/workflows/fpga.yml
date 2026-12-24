@@ -124,8 +124,8 @@ jobs:
           {
             echo "Open Web-888 FPGA bitstreams, built by CI (Vivado 2026.1) from this tag."
             echo
-            echo "* \`websdr_pfb.bit\`: the channelizer, HF in 30 kHz bins + a tuner for 32 users (signature \`0x0E5D2010\`; its own register map, \`docs/channelizer.md\`)"
-            echo "* \`websdr_pfb_vhf.bit\`: the channelizer for a 98.304 MHz ADC clock: VHF 98.3-147.5 MHz (undersampled) in 24 kHz bins + a tuner for 32 users (signature \`0x0E5D2110\`)"
+            echo "* \`websdr_pfb.bit\`: the channelizer, HF in 30 kHz bins + a tuner for 64 users (signature \`0x0E5D4010\`; its own register map, \`docs/channelizer.md\`)"
+            echo "* \`websdr_pfb_vhf.bit\`: the channelizer for a 98.304 MHz ADC clock: VHF 98.3-147.5 MHz (undersampled) in 24 kHz bins + a tuner for 64 users (signature \`0x0E5D4110\`)"
             echo "* \`ps7_init.tar.gz\`: the PS7 initialisation (DDR, MIO, clocks) for a first-stage loader"
             echo "* \`SHA256SUMS\`, timing and utilization reports"
             echo
