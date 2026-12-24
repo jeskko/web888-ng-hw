@@ -22,8 +22,8 @@
 //   (tune_fir.mem for DEC 5, tune_fir_d4.mem for 4; DC gain 2^18) over
 //   the history, one tap a clock on two multipliers (7680 clocks for 64
 //   users, of the 2048 * DEC between passes: 10 240, or 8192 for DEC 4;
-//   the 128 frames of history leave 8 for the pass to run into); out = (acc + 2^6) >> 7: a full-scale sine reads 2^29, as
-//   RX samples. The words {Q, I} go out in user order, a frame of NU, if
+//   the 128 frames of history leave 8 for the pass to run into);
+//   out = (acc + 2^6) >> 7: a full-scale sine reads 2^29, as RX samples. The words {Q, I} go out in user order, a frame of NU, if
 //   `run` was set when the pass began (whole frames for the ring writer).
 
 module pfb_tune #(
@@ -349,27 +349,41 @@ module pfb_tune #(
 endmodule
 
 // Simple dual-port block RAM (Vivado's template: write and registered read
-// in their own processes). Zero at power-up, as block RAM is.
+// in their own processes), in banks of 4096 words: the deepest a block RAM
+// is 9 bits wide with (8192 x 4 loses the parity bits, a block RAM more
+// for 36). Zero at power-up, as block RAM is.
 module tune_ram #(
   parameter integer W  = 36,
-  parameter integer AW = 12
+  parameter integer AW = 13          // 12 or more
 ) (
   input  wire          clk,
   input  wire          we,
   input  wire [AW-1:0] waddr,
   input  wire [W-1:0]  wdata,
   input  wire [AW-1:0] raddr,
-  output reg  [W-1:0]  rdata
+  output wire [W-1:0]  rdata
 );
-  (* ram_style = "block" *) reg [W-1:0] mem [0:(1 << AW) - 1];
+  localparam integer NB = 1 << (AW - 12);
+  wire [NB*W-1:0] q;
+  reg  [AW-12:0]  sel = 0;            // (a bit more than needed)
+  always @(posedge clk) sel <= raddr >> 12;
+  assign rdata = q[sel*W +: W];
+  genvar b;
+  generate
+    for (b = 0; b < NB; b = b + 1) begin : g_bank
+      (* ram_style = "block" *) reg [W-1:0] mem [0:4095];
+      reg [W-1:0] rd = {W{1'b0}};
 `ifndef SYNTHESIS
-  integer i;
-  initial for (i = 0; i < (1 << AW); i = i + 1) mem[i] = {W{1'b0}};
+      integer i;
+      initial for (i = 0; i < 4096; i = i + 1) mem[i] = {W{1'b0}};
 `endif
-  always @(posedge clk)
-    if (we) mem[waddr] <= wdata;
-  always @(posedge clk)
-    rdata <= mem[raddr];
+      always @(posedge clk)
+        if (we && (waddr >> 12) == b) mem[waddr[11:0]] <= wdata;
+      always @(posedge clk)
+        rd <= mem[raddr[11:0]];
+      assign q[b*W +: W] = rd;
+    end
+  endgenerate
 endmodule
 
 `default_nettype wire

@@ -66,6 +66,11 @@ puts $tf "set_input_delay -clock adc_clk -max 4.000 \[get_ports {adc_dat_a_i\[*\
 puts $tf "set_input_delay -clock adc_clk -min 1.300 \[get_ports {adc_dat_a_i\[*\] adc_ofl_i}\]"
 puts $tf "set_clock_uncertainty -setup $guard_ns \[get_clocks -of_objects \[get_pins -hierarchical -filter {NAME =~ *clkgen/pll/CLKOUT0}\]\]"
 puts $tf "set_property BITSTREAM.GENERAL.COMPRESS TRUE \[current_design\]"
+# the channelizers' signature (web888_core: 64 tuner users) in the .bit
+# file's header, for the emulator (emu/scripts/bitsigs.py)
+if {$pfb} {
+  puts $tf "set_property BITSTREAM.CONFIG.USERID [expr {$pfb_vhf ? "0x0E5D4110" : "0x0E5D4010"}] \[current_design\]"
+}
 close $tf
 add_files -fileset constrs_1 [list [file join $root constraints web888.xdc] [file join $build timing.xdc]]
 

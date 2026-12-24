@@ -160,37 +160,46 @@ module pfb_fir #(
     end
   endgenerate
 
-  // ---- the coefficients: stage 2, the ROMs' output registers (word
-  // {r3, r2, r1, d, c}) and the position's low bit
+  // ---- the coefficients: stage 2, the ROM words {r3, r2, r1, d, c} and the
+  // position's low bit. A word serves two positions, so the two taps of a
+  // ROM (their positions have the same low bit, T being odd) take turns at
+  // its one port: tap t at even positions, tap T - 1 - t at odd ones, for
+  // its next pair (the tap before it is there already). Written as two
+  // reads, synthesis built each ROM twice.
   localparam integer RW = CB + DB + 6;
   wire [RW-1:0] c2 [0:T-1];
   wire          l2 [0:T-1];
   generate
     for (t = 0; t < NR; t = t + 1) begin : g_rom
       localparam [7:0] DIGIT = 8'h30 + t;   // T <= 19: one digit
-      // one block RAM, both its ports reading. Both reads are written in one
-      // block as here on purpose: apart, synthesis built every ROM twice.
+      localparam integer U = T - 1 - t;     // the partner: position D - 1 - k
       (* rom_style = "block" *) reg [RW-1:0] rom [0:D/2-1];
       initial $readmemh({COEF_PREFIX, DIGIT, ".mem"}, rom);
-      localparam integer U = T - 1 - t;     // the partner: position D - 1 - k
-      reg [RW-1:0] qa = 0, qb = 0, qa2 = 0, qb2 = 0;
-      reg          la = 1'b0, lb = 1'b0, la2 = 1'b0, lb2 = 1'b0;
+      reg [RW-1:0] q = 0, qa = 0;
+      reg          la = 1'b0, lla = 1'b0;
+      wire         lo = k[t][0];
+      wire [LD-2:0] ad;
       always @(posedge clk)
         if (ce) begin
-          qa  <= rom[k[t][LD-1:1]];
-          qb  <= rom[~k[U][LD-1:1]];
-          qa2 <= qa;
-          qb2 <= qb;
-          la  <= k[t][0];
-          lb  <= ~k[U][0];
-          la2 <= la;
-          lb2 <= lb;
+          q   <= rom[ad];
+          la  <= lo;
+          lla <= la;
+          if (!la) qa <= q;
         end
-      assign c2[t] = qa2;
-      assign l2[t] = la2;
+      assign c2[t] = qa;
+      assign l2[t] = lla;
       if (U != t) begin : g_b
-        assign c2[U] = qb2;
-        assign l2[U] = lb2;
+        reg [RW-1:0] qb = 0, qqb = 0;
+        assign ad = lo ? ~k[U-1][LD-1:1] : k[t][LD-1:1];
+        always @(posedge clk)
+          if (ce) begin
+            if (la)  qb  <= q;
+            if (!la) qqb <= qb;
+          end
+        assign c2[U] = qqb;
+        assign l2[U] = ~lla;
+      end else begin : g_a
+        assign ad = k[t][LD-1:1];
       end
     end
   endgenerate
