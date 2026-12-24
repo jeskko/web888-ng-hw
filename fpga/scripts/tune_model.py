@@ -24,7 +24,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GEN = os.path.join(HERE, "..", "rtl", "gen")
-NU = 32
+NU = 64
 
 
 def load_mem(name, bits):

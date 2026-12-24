@@ -4,8 +4,8 @@
 
 // The bins tuner (hw/docs/channelizer.md §3.8): NU receivers at 12 kS/s
 // (the frame rate / DEC: 60 kS/s / 5 at the HF clock of 122.88 MHz,
-// 48 kS/s / 4 at the VHF build's 98.304 MHz) from the channelizer's bins, each a frequency, all time-shared on one
-// datapath. scripts/tune_model.py is the bit-exact model.
+// 48 kS/s / 4 at the VHF build's 98.304 MHz) from the channelizer's bins,
+// each a frequency, all time-shared on one datapath. scripts/tune_model.py is the bit-exact model.
 //
 // * Tuning: user u's 48-bit frequency word (f / fs * 2^48, the stock RX
 //   NCOs' encoding) through cfg: word 2u its low 32 bits, word 2u + 1
@@ -13,20 +13,21 @@
 //   the bin k = round(inc / 2^36) and the offset's phase step at the frame
 //   rate, pinc = (inc - k * 2^36) >> 5; the phase restarts at 0.
 // * Capture: as the bins stream past (k = 0..2047, one per valid), each
-//   user's comparator keeps its bin's sample; at the frame's end all are
-//   moved to a shift register for the mixer.
+//   user's comparator says whether it is its bin; a bin somebody wants
+//   goes into a queue with the set of its users, for the mixer.
 // * Mixer (per frame, a user per clock): x * e^-jp (sincos32), rounded to
 //   18 bits (saturating at -6 dBFS), into the user's 128-sample history
 //   (block RAM, {user, frame mod 128}); p += pinc. Disabled users store 0.
 // * Decimator (after every DEC-th frame's mixer pass): per user, 120 taps
 //   (tune_fir.mem for DEC 5, tune_fir_d4.mem for 4; DC gain 2^18) over
-//   the history, one tap a clock on two multipliers (3840 clocks for 32
-//   users, of the 2048 * DEC between passes); out = (acc + 2^6) >> 7: a full-scale sine reads 2^29, as
+//   the history, one tap a clock on two multipliers (7680 clocks for 64
+//   users, of the 2048 * DEC between passes: 10 240, or 8192 for DEC 4;
+//   the 128 frames of history leave 8 for the pass to run into); out = (acc + 2^6) >> 7: a full-scale sine reads 2^29, as
 //   RX samples. The words {Q, I} go out in user order, a frame of NU, if
 //   `run` was set when the pass began (whole frames for the ring writer).
 
 module pfb_tune #(
-  parameter integer NU        = 32,
+  parameter integer NU        = 64,
   parameter integer T         = 120,
   parameter integer DEC       = 5,     // frames per output (2..8)
   parameter         COEF_FILE = "tune_fir.mem",
@@ -39,7 +40,7 @@ module pfb_tune #(
   input  wire               in_valid,
 
   input  wire               cfg_we,
-  input  wire [5:0]         cfg_idx,
+  input  wire [$clog2(NU):0] cfg_idx,
   input  wire [31:0]        cfg_data,
 
   input  wire               run,
@@ -72,12 +73,12 @@ module pfb_tune #(
   wire [10:0]       c2_kc = c2_k > 13'd2047 ? 11'd2047 : c2_k[10:0];
   wire signed [48:0] c2_d = $signed({1'b0, c2_inc}) - $signed({2'b0, c2_kc, 36'd0});
   always @(posedge clk) begin
-    if (cfg_we && !cfg_idx[0] && cfg_idx[5:1] < NU)
-      lo[cfg_idx[5:1]] <= cfg_data;
-    c1_v   <= cfg_we && cfg_idx[0] && cfg_idx[5:1] < NU;
-    c1_u   <= cfg_idx[5:1];
+    if (cfg_we && !cfg_idx[0] && cfg_idx[UW:1] < NU)
+      lo[cfg_idx[UW:1]] <= cfg_data;
+    c1_v   <= cfg_we && cfg_idx[0] && cfg_idx[UW:1] < NU;
+    c1_u   <= cfg_idx[UW:1];
     c1_en  <= cfg_data[31];
-    c1_inc <= {cfg_data[15:0], lo[cfg_idx[5:1]]};
+    c1_inc <= {cfg_data[15:0], lo[cfg_idx[UW:1]]};
     c2_v   <= c1_v;
     c2_u   <= c1_u;
     c2_en  <= c1_en;
@@ -93,7 +94,9 @@ module pfb_tune #(
   // Each user's comparator; a bin some users want goes into a queue with
   // the set of them (and the frame's last bin marks the frame's end), and
   // the sequencer hands the users to the mixer one a clock. No per-user
-  // sample registers: at most NU + 1 entries a frame, a 64-deep queue.
+  // sample registers. Entries come at most one a clock and leave in two
+  // clocks and one for each user, so 64 users in 64 bins next to each
+  // other fill 43 of the 64 places.
   reg signed [24:0] r_re = 25'sd0, r_im = 25'sd0;
   reg [10:0]        r_k = 11'd0;
   reg               r_v = 1'b0;
@@ -250,7 +253,7 @@ module pfb_tune #(
   end
 
   // ---------------------------------------------------------------- history
-  // {user, frame mod 128}: 4096 x 36 bits, block RAM (4 BRAM36)
+  // {user, frame mod 128}: 8192 x 36 bits, block RAM (8 BRAM36)
   wire [UW+6:0] h_raddr;
   wire [35:0]   h_rd;
   tune_ram #(.W(36), .AW(UW + 7)) hist (

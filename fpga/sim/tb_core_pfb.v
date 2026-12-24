@@ -188,8 +188,8 @@ module tb_core_pfb;
     reg [47:0] inc;
     begin
       inc = hz / FS * 281474976710656.0;
-      gp_write(EV + 4 * (64 + 2 * u), inc[31:0], 4'hf);
-      gp_write(EV + 4 * (65 + 2 * u), {en, 15'd0, inc[47:32]}, 4'hf);
+      gp_write(EV + 4 * ((u < 32 ? 64 : 128) + 2 * u), inc[31:0], 4'hf);
+      gp_write(EV + 4 * ((u < 32 ? 65 : 129) + 2 * u), {en, 15'd0, inc[47:32]}, 4'hf);
     end
   endtask
 
@@ -270,7 +270,7 @@ module tb_core_pfb;
     while (dut.rst) @(posedge clk_out);
     repeat (10) @(posedge clk_out);
 
-    r32(STS + 32'h00, d); check("signature (32 tuner users)", d, VHF ? 32'h0E5D2110 : 32'h0E5D2010);
+    r32(STS + 32'h00, d); check("signature (64 tuner users)", d, VHF ? 32'h0E5D4110 : 32'h0E5D4010);
     r32(STS + 32'h18, d); check("build id", d, 32'h20261029);
     r32(EV, d);           check("ev window reads 0", d, 0);
 
@@ -287,6 +287,7 @@ module tb_core_pfb;
     // its ring (the stock RX registers) at TN_BASE, 256 bursts
     tune(0, F1 - 1.0e3, 1);
     tune(1, FS * 5.0 / 122.88, 1);
+    tune(40, F1 - 1.0e3, 1);            // (the second block of tuner words)
     w32(32'h8c, TN_BASE);
     w16(32'h90, 16'd255);
     w16(32'h00, 16'h0081);              // RX (the tuner) and PPS_START
@@ -351,7 +352,7 @@ module tb_core_pfb;
       check("its bin is the tone", mag(rx_mem.mem[gen2_at + 1]) > 1000, 1);
     end
 
-    // the tuner: frames of 32 words at 12 kS/s since the start; its
+    // the tuner: frames of 64 words at 12 kS/s since the start; its
     // history holds the chain's uninitialised first frames for 120 more,
     // so wait them out, then the newest frame
     repeat (2048 * 150) @(posedge clk_out);
@@ -360,7 +361,7 @@ module tb_core_pfb;
     r32(STS + 32'h34, d); check("tuner drops", d, 0);
     r32(STS + 32'h04, d);
     $display("     tuner ring pointer %0d bursts", d[15:0]);
-    hdr = (d[15:0] * 16 / 32 - 1) * 32;
+    hdr = (d[15:0] * 16 / 64 - 1) * 64;
     w = wf1_mem.mem[TN_BASE / 8 + hdr];
     $display("     tuner user 0 %0d %0d, user 1 %0d %0d", $signed(w[31:0]), $signed(w[63:32]),
              $signed(wf1_mem.mem[TN_BASE / 8 + hdr + 1][31:0]),
@@ -368,6 +369,9 @@ module tb_core_pfb;
     check("tuner words defined", ^{w, wf1_mem.mem[TN_BASE / 8 + hdr + 1]} !== 1'bx, 1);
     check("tuner: the tone's user > 1000x the empty one",
           mag(w) > 1000 * mag(wf1_mem.mem[TN_BASE / 8 + hdr + 1]) && mag(w) > 1000000, 1);
+    check("tuner: user 40 has the tone too",
+          2 * mag(wf1_mem.mem[TN_BASE / 8 + hdr + 40]) > mag(w), 1);
+    check("tuner: user 63, not tuned, reads 0", mag(wf1_mem.mem[TN_BASE / 8 + hdr + 63]), 0);
     check("tuner interrupts", irq_tune > 0, 1);
 
     check("bins interrupts", irq_bins > 0, 1);

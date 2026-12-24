@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 `timescale 1 ns / 1 ps
 
-// pfb_tune alone: 32 users on a stream of pseudo-random bins (one a clock,
+// pfb_tune alone: 64 users on a stream of pseudo-random bins (one a clock,
 // k = 0..2047), the users' bins and the outputs dumped for
 // scripts/tune_model.py (bit-exact). Users cover bin 0 and 2047, the
 // rounding edges at +-15 kHz, a bin centre, users sharing a bin, a
-// disabled one, a bin driven to saturation. `run` rises after the first
+// disabled one, 32 bins next to each other, a bin driven to saturation. `run` rises after the first
 // pass: that pass must not come out. A `run` dropout in the middle of a
 // pass (a ring restart) must cut no frame: output comes in whole frames.
 
@@ -17,7 +17,7 @@ module tb_tune;
 
   parameter integer DEC = 5;
   parameter         COEF = "../rtl/gen/tune_fir.mem";
-  localparam integer NU = 32;
+  localparam integer NU = 64;
   localparam integer FRAMES = 300;
   // the words as at 122.88 MHz for both: the tuner sees only words, so
   // the same bins and offsets from the bin centre (in bin units) are
@@ -34,7 +34,7 @@ module tb_tune;
   reg [10:0]        k = 0;
   reg               valid = 0;
   reg               cfg_we = 0;
-  reg [5:0]         cfg_idx = 0;
+  reg [6:0]         cfg_idx = 0;
   reg [31:0]        cfg_data = 0;
   reg               run = 0;
   wire [63:0]       m_data;
@@ -58,10 +58,12 @@ module tb_tune;
     f[4] = 7.08e6;    f[5] = 7.0949e6;  f[6] = 7.065e6;   f[7] = 0.0;
     f[8] = 14.074e6;  f[9] = 7.0951e6;  f[10] = 3.5e6;    f[11] = 10.136e6;
     for (u = 12; u < NU; u = u + 1) f[u] = 1.0e6 + u * 1.7317e6;
+    // bins next to each other, the queue's fullest: 32 users, one a bin
+    for (u = 32; u < NU; u = u + 1) f[u] = 30.0e6 + (u - 32) * 30.0e3 + 731.0;
     for (u = 0; u < NU; u = u + 1) inc[u] = f[u] / FS * 281474976710656.0;
   end
 
-  task cfg(input [5:0] idx, input [31:0] d);
+  task cfg(input [6:0] idx, input [31:0] d);
     begin
       @(posedge clk) begin cfg_we <= 1; cfg_idx <= idx; cfg_data <= d; end
       @(posedge clk) cfg_we <= 0;
@@ -100,7 +102,7 @@ module tb_tune;
       for (j = 0; j < 2048; j = j + 1) begin
         @(posedge clk) begin
           // a restart: the pass of frame RS - 1 is emitting from its
-          // frame end + ~40 clocks for 3840 clocks
+          // frame end + ~40 clocks for 7680 clocks
           if (n == RS && j == 1000) run <= 0;
           if (n == RS && j == 1003) run <= 1;
           valid <= 1;

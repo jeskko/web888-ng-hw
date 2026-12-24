@@ -22,7 +22,8 @@
 // (base + 0x3000000, words 0..63). With TUNE users, the bins tuner
 // (pfb_tune, docs/channelizer.md §3.8) is the RX: 12 kS/s receivers from
 // the bins, frequencies through EV words 64 + 2u (low) and 65 + 2u
-// ({enable, high 16 bits}), its ring through the stock RX registers and
+// ({enable, high 16 bits}; users from 32 on 64 words further up, at
+// 128 + 2u), its ring through the stock RX registers and
 // status on m_axi_wf1 (HP2), its interrupt in RX's place (irq 2).
 //
 // PFB_VHF = 1: the channelizer for the VHF clock, 98.304 MHz (the stock
@@ -38,7 +39,7 @@ module web888_core #(
   parameter integer BUILD_ID        = 0,         // e.g. 32'h20261016, reported at STS 0x18
   parameter         ROM_FILE        = "sincos_qw.mem",
   parameter integer PFB             = 0,         // 1: the channelizer build
-  parameter integer TUNE            = 32,        // PFB: the bins tuner's users (0: none)
+  parameter integer TUNE            = 64,        // PFB: the bins tuner's users (0: none; 32, 64)
   parameter integer PFB_VHF         = 0,         // PFB: 1 for the VHF clock (above)
   // the channelizer's ROM tables (rtl/gen; Vivado finds them by name, a
   // simulation passes paths)
@@ -650,18 +651,22 @@ module web888_core #(
 
   if (TUNE > 0) begin : tune
   // ---- the bins tuner: the RX of this build, on HP2
-  wire        tn_we = ev_valid && ev_idx >= 10'd64 && ev_idx < 10'd64 + 2 * TUNE;
+  // EV words 64..127: users 0..31; 192..255: users 32..63
+  localparam integer TIW = $clog2(TUNE) + 1;
+  wire        tn_we  = ev_valid && ev_idx[9:8] == 2'd0 && ev_idx[6] &&
+                       (TUNE > 32 || !ev_idx[7]);
+  wire [6:0]  tn_idx = {ev_idx[7], ev_idx[5:0]};
   wire [63:0] tn_d;
   wire        tn_v;
   pfb_tune #(.NU(TUNE), .DEC(PFB_VHF ? 4 : 5), .COEF_FILE(TUNE_COEF_FILE),
              .ROM_FILE(ROM_FILE)) tuner (
     .clk(clk), .in_re(ch_re), .in_im(ch_im), .in_k(ch_k), .in_valid(ch_valid),
-    .cfg_we(tn_we), .cfg_idx(ev_idx[5:0]), .cfg_data(ev_data),
+    .cfg_we(tn_we), .cfg_idx(tn_idx[TIW-1:0]), .cfg_data(ev_data),
     .run(rx_run), .m_data(tn_d), .m_valid(tn_v), .m_frame());
 
-  // a small FIFO, pinned to LUT RAM (12 kS/s frames; left to synthesis,
-  // its 64 words took a whole block RAM)
-  axi_ring_writer #(.FIFO_AW(6), .FRAME(TUNE), .FIFO_STYLE("distributed")) tune_dma (
+  // a small FIFO (two frames), pinned to LUT RAM (12 kS/s frames; left to
+  // synthesis, it took a whole block RAM)
+  axi_ring_writer #(.FIFO_AW($clog2(TUNE) + 1), .FRAME(TUNE), .FIFO_STYLE("distributed")) tune_dma (
     .clk(clk), .rst(rst), .enable(rx_en), .base_addr(rx_addr), .len_m1(rx_len),
     .oneshot(16'd0), .running(rx_run), .ptr(rx_ptr), .burst_done(rx_done),
     .overflow(rx_ovf), .frames(rx_frames), .drops(rx_drops), .bursts(rx_bursts),

@@ -380,12 +380,27 @@ flowchart LR
   with no saturation: the same floor, +0.02 dB.
 * **Polyphase FIR:** 4096 branch sums per 2048 samples is two per clock,
   each T taps: 2T multiply-accumulates per clock (**22 DSP** at T = 11).
-  The history is 2T + 1 = 23 banks of one half-block (2048 samples, two
-  per 32-bit word: one BRAM36 each), in rotation: 22 read, one written.
-  For a frame every bank reads the same word, and each tap picks its
-  bank through a mux. The products are summed in a registered pairwise
-  tree. Coefficients: 6 ROMs, taps t and T − 1 − t sharing one through
-  its two ports (the prototype is symmetric).
+  The history goes from tap to tap: each tap has a RAM of two half-blocks
+  (2048 samples each, two per 32-bit word: 2 BRAM36 a tap). A word is
+  read twice, in the first half of one frame and the second half of the
+  next; the second time it moves on into the next tap's RAM, at the
+  address where that tap has just read its own word for the last time. So
+  only tap 0 (three half-blocks: written in ascending order, read in
+  descending) chooses between RAMs. The sums are two DSP cascades, tap t
+  running t clocks behind tap 0, and the rounding is a constant in the
+  first DSP. Coefficients: 6 ROMs, taps t and T − 1 − t sharing one
+  through its two ports (the prototype is symmetric); a ROM word holds
+  four coefficients as h[4m + f] = c + f·d + r_f (35 bits, exact:
+  `scripts/pack_coef.py`), one BRAM36 a ROM.
+  * Until 2026-12-24 the history was 2T + 1 = 23 banks in rotation, all
+    read at the same word, each tap picking its bank: two thirds of the
+    FIR's 3300 LUTs were those muxes, the rest mostly the adder tree. It
+    also relied on each tap's bank counter staying in step with the
+    write counter: a clock too short for its paths (before the PLL locks,
+    or when it loses its lock) could part them, and every bin was wrong
+    until the next bitstream load. The chain has no such relation: after
+    any upset it is right again once its history has been filled anew,
+    23 half-blocks or 0.4 ms (`make sim-heal`).
 * **Not Xilinx FFT IP:** the design stays our own GPL RTL, simulated
   with Icarus against the model, like the rest of `fpga/`.
 
