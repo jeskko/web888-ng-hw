@@ -77,9 +77,11 @@ alignment instead:
 
 * RX words enter the FIFO only as whole frames; on overflow a complete frame
   is dropped (0x34, flag 0).
-* A PLL unlock resets only the DSP datapath. Registers, the AXI slave and the
-  DMA masters keep running (no CFG loss, no half-finished AXI transactions),
-  and the packer pads the interrupted frame with zeros.
+* A PLL unlock resets the DSP datapath and the PLL itself (left alone it may
+  not lock again on a clock that came back at another rate). Registers, the
+  AXI slave and the DMA masters keep running (no CFG loss, no half-finished
+  AXI transactions), and the packer pads the interrupted frame with zeros.
+  The RX ring has no headers, so start RX again after one (STS counts them).
 * An out-of-order token inside the shared CIC resets the RX backend, pads the
   frame and resyncs on channel 0 (flag 3).
 

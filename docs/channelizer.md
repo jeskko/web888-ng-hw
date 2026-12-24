@@ -802,6 +802,17 @@ invisible. `make sim-capture` runs 240 captures with every sample its own
 number: each ring in order, its end and its trigger where the registers say;
 then a PLL unlock and a memory that stops.
 
+**Cost and result** (2026-12-24, hw CI 51494202802; with the shorter FIR
+chain, whose coefficient ROMs and history take less, and 64 tuner users):
+LUT 66 % (11 697), slices 98 %, **BRAM 59 of 60**, DSP 64 of 80; WNS +0.058 ns
+with the guardband, the VHF build +0.570 ns.
+
+**On the unit** (the same day): `zsdr-test` all passed five times in a row on
+the HF build, both builds ran web888d with 64 receivers. The first two
+overloads of the ADC caught were 12 and 95 samples at full scale, as many as
+the overflow counter said. The ADC clock taken away for 10-90 ms, 31 times:
+the chain came back each time (267 unlocks counted), FT8 as before.
+
 ## 4. Server side
 
 * New backend next to the stock-driver one: the `Radio` trait gains (or

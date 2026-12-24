@@ -776,7 +776,8 @@ static void t_tune(void)
 	      "tuner: RX_PARAM users 0 (7.074 MHz), 1 (off)");
 	CHECK(ioctl(fd, ZSDR_RX_START, 40) == 0, "tuner: RX_START 40");
 	t0 = now();
-	while ((t = now() - t0) < 1.0) {
+	/* a second, and the frame it ends in: one is several bursts */
+	while ((t = now() - t0) < 1.0 || (got % fb && t < 1.1)) {
 		/* past the buffer's end on from its start, on a whole frame */
 		long at = got % ((long)sizeof(buf) / fb * fb);
 
@@ -956,7 +957,7 @@ static void t_pfb(void)
 	struct zsdr_pfb_info in = { 0 };
 	struct zsdr_pfb_status st;
 	static float line[2048];
-	double pw[64], t0, cpu0;
+	double pw[64] = { 0 }, p1[64], t0, cpu0;
 	long lines = 0, bad = 0, frames = 0, gaps = 0, n;
 	uint32_t last = UINT32_MAX, f0, flags0;
 	int kmax = 2, kmin = 2, k, sel[65], i;
@@ -1010,9 +1011,12 @@ static void t_pfb(void)
 		if (now() - t0 > 2)
 			break;
 		pfb_fill(ZSDR_PFB_BINS, 100);
-		n = pfb_parse_bins(1, 3, pw, &gaps, &last);
+		n = pfb_parse_bins(1, 3, p1, &gaps, &last);
 		if (n < 0)
 			break;
+		/* the last read that had a whole frame */
+		if (n > 0)
+			memcpy(pw, p1, 3 * sizeof(*pw));
 		frames += n;
 	}
 	CHECK(frames > 1000 && !gaps, "gen-1 frames %ld, gaps %ld", frames, gaps);
