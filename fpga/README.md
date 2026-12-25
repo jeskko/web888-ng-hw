@@ -9,29 +9,38 @@ under the **stock firmware and stock `zynqsdr` kernel driver**: copy
 the server. The contract was recovered from the open server code and the
 driver (see `../docs/`), and is documented in `doc/register-map.md`.
 
-**Status:** HF and VHF from release v0.2.0 (2026-10-28); v0.3.0 added
-the channelizer, v0.4.0 its zoom engine, v0.5.0 its VHF build.
-**The stock-compatible HF and VHF bitstreams are frozen at v0.5.0**
-(2026-11-12): CI builds only the channelizers from then on, and
-web888-ng-os runs the channelizer by default. Their sources stay and
-still simulate (`make sim`); `make hf vhf` builds them by hand. The
-rebuilds after v0.2.0 (shared code changed) haven't run on hardware. The HF bitstream runs on a
-stock Web-888 with the stock driver (`../docs/hardware-test-plan.md`):
-48 k frames/s, web888d with web users and FT8/FT4/WSPR skimmers for an
-hour. The VHF bitstream is simulated and timing-clean, not yet run on
-hardware. v0.1.0 hung the board (its bus reset came from FCLK_RESET0_N,
-which the PS holds while fclk0 is gated; now a PL power-on counter).
+**Status of these two: frozen at v0.5.0** (2026-11-12). CI builds only
+the channelizer from then on. Their sources stay and still simulate
+(`make sim`); `make hf vhf` builds them by hand.
 
-`rtl/fft/` holds the channelizer, a third bitstream (`websdr_pfb.bit`,
-`make pfb`, released in v0.3.0; `../docs/channelizer.md`): the whole HF
-band in 30 kHz bins, a power line and a tuner for 64 receivers. It is
-not stock-compatible (web888d's bins mode, the open driver) and has run
-on the project's unit since 2026-10-29. v0.4.0 adds its zoom engine
-(power spectra of runs of bins for zoomed waterfalls; on the unit since
-2026-11-11). `make pfb_vhf` builds it for the VHF input
-(`websdr_pfb_vhf.bit`: a 98.304 MHz ADC clock, 98.304-147.456 MHz
-undersampled in 24 kHz bins; `../docs/channelizer.md` §3.10; ran on
-the project's unit 2026-11-12, without a VHF antenna).
+* HF v0.2.0 has run on a stock Web-888 with the stock driver
+  (`../docs/hardware-test-plan.md`): 48 k frames/s, web888d with web users
+  and FT8/FT4/WSPR skimmers for an hour. The rebuilds after it (shared
+  code changed) haven't run on hardware.
+* VHF is simulated and timing-clean, but has never run on hardware.
+* Don't use v0.1.0: it hung the board (its bus reset came from
+  FCLK_RESET0_N, which the PS holds while fclk0 is gated; now a PL
+  power-on counter).
+
+## The channelizer
+
+`rtl/fft/` holds the bitstream web888-ng-os runs (`websdr_pfb.bit`,
+`make pfb`; `../docs/channelizer.md`): the whole HF band in 30 kHz bins,
+a power line and a tuner for 64 receivers. It is not stock-compatible: it
+needs the open driver and web888d. On hardware since 2026-10-29.
+
+`make pfb_vhf` builds it for the VHF input (`websdr_pfb_vhf.bit`: a
+98.304 MHz ADC clock, 98.304-147.456 MHz undersampled in 24 kHz bins;
+`../docs/channelizer.md` §3.10). It has received airband, APRS and a 2 m
+repeater on an antenna (2026-12-03).
+
+| release | added |
+|---|---|
+| v0.3.0 | the channelizer, with a tuner for 32 receivers |
+| v0.4.0 | the zoom engine: power spectra of runs of bins, for zoomed waterfalls |
+| v0.5.0 | the VHF build |
+| v0.6.0 | the PPS stamp: GPS times for the samples |
+| v0.7.0 | 64 receivers, the raw ADC capture, recovery after a clock loss |
 
 ## Architecture
 

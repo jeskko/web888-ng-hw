@@ -12,7 +12,7 @@ offline against the model.
 Vendor binaries (kernel, initramfs, DTB, SD image) are extracted locally
 from the release zip and never committed.
 
-## Status (2026-10-30)
+## Status
 
 | milestone | state |
 |---|---|
@@ -25,7 +25,6 @@ from the release zip and never committed.
 | G. web888-ng-os's SD card image through the boot ROM (`--bootrom --boot-mode sd`): SPL, U-Boot, A/B slots | done: `tests/sd-image.sh` (boot, ADC clock, web888.txt, slot marked good, fallback to slot B) |
 | H. updates of that image (RAUC) | done: `tests/ota.sh` (streamed install, power cut during an install, a bad update rolled back) |
 | I. chain-loading from the stock firmware (`../tools/chainboot`) | done: our image and the stock kernel both chain-load |
-
 | J. the channelizer, the PPS stamp, the ADC clock from the Si5351, a GPS receiver | done (2026-12-23): `tests/pfb-check.py` against the gateware's own coefficients; web888d in bins mode (audio, waterfall), chrony on GPS + PPS, the ADC clock trimmed to GPS, Kiwi IQ timestamps on a keyed carrier's edges |
 
 ## The PL model

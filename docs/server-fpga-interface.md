@@ -38,8 +38,8 @@ That gives two possible ways to build a drop-in open FPGA:
 
 **Since then (2026-10-28):** both were done. The stock driver was reverse-engineered
 (`docs/stock-driver.md`), and the open bitstream (`fpga/`, release v0.2.0) implements its register
-map: it runs on a stock unit with the stock driver (option A, `docs/hardware-test-plan.md`). An open
-driver (option B, `driver/`) is complete in the emulator but not yet tested on hardware.
+map: it runs on a stock unit with the stock driver (option A, `docs/hardware-test-plan.md`). The open
+driver (option B, `driver/`) has run on hardware since 2026-10-29, in web888-ng-os.
 
 ---
 

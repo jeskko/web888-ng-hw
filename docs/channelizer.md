@@ -1,17 +1,22 @@
 # Channelizer bitstream (design note)
 
-Status: **released** in web888-ng-hw v0.3.0 (`websdr_pfb.bit`,
-2026-10-30). The datapath, its outputs (bin selector, power line, ring
-DMAs) and the bins tuner (§3.8) are bit-exact to the model in
-simulation; timing is met with the guardband. It has run on the
-project's unit since 2026-10-29: web888d in bins mode, 32 tuner channels
-and FT8 skimmers on ten bands. v0.4.0 (2026-11-11) adds the zoom
-engine (§3.9). A VHF build (`websdr_pfb_vhf.bit`, §3.10: 98.304 to
-147.456 MHz by undersampling) is on `main`, not yet released; it ran
-on the project's unit on 2026-11-12 (§3.10). Progress notes: §5. This is the core of
-the open-FPGA milestone (server design §11, M6).
-It drops compatibility with the stock server's FPGA interface. The
-stock bitstream stays usable as a fallback with its own backend.
+Status: **released, and what web888-ng-os runs** (`websdr_pfb.bit`; on
+hardware since 2026-10-29). The datapath, its outputs (bin selector,
+power line, ring DMAs) and the bins tuner are bit-exact to the model in
+simulation; timing is met with the guardband.
+
+| release | added | |
+|---|---|---|
+| v0.3.0 (2026-10-30) | the channelizer with a tuner for 32 users | §3.8 |
+| v0.4.0 (2026-11-11) | the zoom engine | §3.9 |
+| v0.5.0 (2026-11-12) | the VHF build, `websdr_pfb_vhf.bit` | §3.10 |
+| v0.6.0 (2026-12-03) | the PPS stamp (GPS sample times) | `fpga/doc/register-map.md` |
+| v0.7.0 (2026-12-24) | 64 tuner users, the raw ADC capture, a FIR chain that recovers by itself | §3.8, §3.11 |
+
+The sections keep the numbers of their time: the newest build's are in
+§3.11, the progress notes in §5. The design drops compatibility with the
+stock server's FPGA interface (server design §11, M6); the stock-compatible
+bitstreams stay usable with their own backend.
 
 ## 1. Why
 
@@ -393,7 +398,7 @@ flowchart LR
   clocks, so t reads at even positions and T − 1 − t at odd ones (Vivado
   2026.1 builds a ROM read on two ports twice). A ROM word holds
   four coefficients as h[4m + f] = c + f·d + r_f (35 bits, exact:
-  `scripts/pack_coef.py`), one BRAM36 a ROM.
+  `fpga/scripts/pack_coef.py`), one BRAM36 a ROM.
   * Until 2026-12-24 the history was 2T + 1 = 23 banks in rotation, all
     read at the same word, each tap picking its bank: two thirds of the
     FIR's 3300 LUTs were those muxes, the rest mostly the adder tree. It
@@ -484,7 +489,7 @@ window (users 32..63 at words 192..255).
   `axi_ring_writer` on HP2 (idle in the channelizer build), through the
   stock RX registers; irq 2. Whole frames only: a pass emits if the ring
   was running when it began.
-* **Model and tests**: `scripts/tune_model.py` is bit-exact; `make
+* **Model and tests**: `fpga/scripts/tune_model.py` is bit-exact; `make
   sim-tune` (32 users, edge cases, random bins, a ring restart mid-pass:
   every word equal, whole frames) and `make sim-core-pfb` (through the
   registers: the −12 dBFS tone's user reads 2^29 · 10^(−12/20), an empty
@@ -509,7 +514,7 @@ window (users 32..63 at words 192..255).
   registered with the bin, and `cfg_r` started from its initial value
   instead of `rst`'s fan-out. WNS +0.058 ns with the guardband (the ADC
   input pins, as in the stock HF build; the worst internal path +0.065
-  ns, in the tuner); LUT 83.8 %, BRAM 56.5 of 60. Not yet on the unit.
+  ns, in the tuner); LUT 83.8 %, BRAM 56.5 of 60.
 * **Memories back in block RAM** (hw ae7a7a5, CI 43018104116,
   2026-11-11): the split stage's double buffer was built twice (one
   array read on two ports and written on a third: 12 BRAM36); as two
@@ -688,7 +693,7 @@ both to be measured (step 2 below) before the RTL is written.
 
 **Steps.**
 
-1. `scripts/zoom_model.py`, bit-exact reference (capture, window,
+1. `fpga/scripts/zoom_model.py`, bit-exact reference (capture, window,
    passes with their scaling, power) ✓ (2026-11-11): against a float FFT
    of the same bins it settled 22-bit words and the scaling thresholds
    (above).
@@ -761,7 +766,7 @@ with the clock.
   this build; the driver accepts only 40 there). CI (hw aab5230): **WNS
   +0.456 ns** with the guardband, LUT 77.5 %, BRAM 59 of 60, DSP 71.
 * **Simulated**: `make sim-tune` runs the tuner at ÷5 and ÷4, both
-  bit-exact to `scripts/tune_model.py`; `make sim-core-pfb` runs the
+  bit-exact to `fpga/scripts/tune_model.py`; `make sim-core-pfb` runs the
   whole build both ways through its registers (at 98.304 MHz: the
   −12 dBFS tone in bin 100 at 2.4 MHz, its tuner user at 2^29 ·
   10^(−12/20)).
@@ -780,9 +785,12 @@ with the clock.
   engine's 384 kHz view: 375 Hz points at the line's floor scaled.
   Back to HF by restarting the service: 122.88 MHz again, RX and FT8 as
   before.
-* **Not known yet**: real VHF signals (no VHF antenna yet); the VHF
-  input's filter (what else folds in: FM broadcast 88-98.3 MHz would
-  land mirrored on 98.3-108.6 MHz), its gain, the noise figure.
+* **On an antenna** (2026-12-03, another unit): airband ATIS and
+  controllers, APRS and a 2 m repeater. Strong signals between 148 and
+  196 MHz fold in: images of 152.9-154.5 MHz were seen.
+* **Not known yet**: the VHF input's filter, measured with a generator
+  (FM broadcast 88-98.3 MHz would land mirrored on 98.3-108.6 MHz), its
+  gain, the noise figure.
 
 ### 3.11 The raw ADC samples around an event (2026-12-24)
 
@@ -921,13 +929,10 @@ the chain came back each time (267 unlocks counted), FT8 as before.
 
 ## 6. Open questions
 
-* Exact T, and whether the history fits in BRAM (§3).
-* Bin count: 4096 branches (30 kHz bins) against 2048 (60 kHz bins: half
-  the FFT, but the CPU decimates 120 → 12 kS/s per user).
+* ~~Exact T, and the bin count~~ T = 11, 4096 branches (30 kHz bins): it
+  fits.
 * ~~Do the VHF airband modes carry over?~~ Yes, at 98.304 MHz (§3.10);
   110.592 MHz's 54 kS/s frames don't divide into 12 kS/s.
-* GPS timestamps per frame (sample counter at each frame) for TDoA-grade
-  I/Q: cheap, and planned with M6 anyway.
+* ~~GPS timestamps for TDoA-grade I/Q~~ Done in v0.6.0: the PPS stamp.
 * Wideband streaming (§3.5): in the channelizer bitstream or its own
   bitstream/firmware mode? First, the A9's sustained UDP send rate.
-* Zoom spectra in the PL (§3.9): on the unit since 2026-11-11.

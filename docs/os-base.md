@@ -1,7 +1,10 @@
 # OS base for the open firmware
 
-Status: **decided 2026-10-22: Yocto + RAUC**, built on a self-hosted runner. Decides what the open Web-888 image is built
-on once it no longer reuses the vendor's Alpine release.
+Status: **decided 2026-10-22: Yocto + RAUC**, built on a self-hosted runner,
+and built since then as web888-ng-os (its README and `docs/` describe the
+image as it is). This is the decision's record: the options and reasons are
+as they were in October 2026, and the plans below are marked where they are
+done.
 
 ## Requirements
 
@@ -111,7 +114,7 @@ its image-only model suits an appliance.
   writing a copy and renaming it.
 * **Steady-state writes**: only the U-Boot boot counter (a few bytes per
   boot). Logs go to tmpfs or remote syslog; no periodic clock stamps
-  (chrony + gpsd/PPS set the time).
+  (chrony sets the time, from NTP and the board's GPS).
 * **Licences**: Buildroot's GPL-2.0 does not reach the images it builds.
   RAUC is LGPL-2.1. The open kernel driver stays GPL-2.0-or-later
   (compatible with the kernel); everything else as before.
@@ -153,6 +156,9 @@ The open driver and the image run on hardware:
 * from an SD card on a tester's unit since 2026-10-30 (os v0.2.0).
 
 ## Switching the production unit remotely (evaluated 2026-10-29)
+
+**Done, history:** the unit was chain-loaded this way from 2026-10-29 until
+2026-12-03, when its card was rewritten with our own image over the network.
 
 The unit can't be power-cycled or reached locally, so the first boot of
 our image must not depend on a working image. Facts in

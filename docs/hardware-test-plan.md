@@ -1,4 +1,9 @@
-# Hardware test plan (open bitstream on stock firmware)
+# Hardware test plan
+
+Sections 0-3 and 5 are about the first step, the open bitstream on the stock
+firmware (October 2026; the stock-compatible bitstreams are frozen since).
+Section 4 is the open driver, section 6 GPS. The project's units run
+web888-ng-os from their SD cards since 2026-12-03.
 
 ## 0. Safety net on a remote unit: the watchdog
 
@@ -176,8 +181,9 @@ check). Item 2: yes. Item 3: sideband right (FT8 decodes); levels against
 stock not compared. Item 4: zoom levels checked by a user; time-sharing
 with more than two views not tested. Item 7: about an hour, with
 skimmers and web users; the extension status registers not watched yet.
-Still open: the SD-and-reboot path below, items 5 (PPS needs a GPS
-antenna), 6 (VHF), and the rest of 3, 4 and 7.
+Not done, and no longer planned: the SD-and-reboot path below and item 6
+with `websdr_vhf.bit`. Item 5 and VHF were tested later on the
+channelizer (§6; `channelizer.md` §3.10).
 
 Copy `fpga/build/hf/websdr_hf.bit` and **reboot**. The stock driver's device
 check is sticky per boot, so a service restart after stock passed would not
@@ -200,6 +206,9 @@ re-check the DNA. Then check, in this order:
    drops 0x34 stay at 0.
 
 ## 4. Open driver (web888-ng-os image)
+
+**Passed** (2026-10-29; the driver is in every web888-ng-os since). The
+steps, for another board or a new driver:
 
 Only after section 3 passed. Boot the web888-ng-os image (6.18 kernel,
 open driver `web888-sdr`, no bitstream loaded at boot), console attached:
@@ -227,20 +236,30 @@ Copy the `.orig` files back, or restore the baseline image.
 
 ## 6. GPS (a unit with an antenna)
 
-What is built and tested without a fix is in `server/doc/api.md` §8.6:
+**Results** (two units with an antenna, 2026-12-03 and since 2026-12-04):
+
+| step | result |
+|---|---|
+| 1-4 | pass: 3D fix, `label_shift_s` 0, report 0.2-0.3 s after its second at 38400 baud; chrony `#* GPS`, stratum 1, RMS 1 µs |
+| 5 | pass: no period rejected; crystals +0.007 and -0.34 ppm |
+| 6 | done over a day (2026-12-24/25): the stations' delays are in web888d v0.25.0 and later; WWVH not calibrated (out of reach) |
+| 7, 8 | pass; step 8 made web888d take a silent GPS out of chrony's choice |
+| 9, 10 | not done (no way to block NTP in the image; no reference) |
+| 11 | pass: timebase `gps`, ±5 µs; system clock and GPS stamps agree within 55 µs |
+| 12 | not done with a pulse. DCF77's phase code arrives 0.15-0.25 ms after the computed time, which includes the transmitter's own delay |
+
+How it works is in `server/doc/api.md` §8.6:
 web888d reads the receiver's NMEA (`/dev/ttyPS1`, 8N1; it sets the
 receiver from its default 9600 to `[gps] baud`, 38400, at each start:
 9600 can't carry its output) and the
 kernel's PPS edges (`/dev/pps0`), and sends chrony the clock's error at
 each edge (`refclock SOCK /run/chrony.gps.sock refid GPS`). The ADC clock
-loop takes the FPGA's PPS periods. The remote unit has no antenna: its
+loop takes the FPGA's PPS periods. Without an antenna the
 receiver says `ANTENNA OPEN` and sees a couple of GLONASS satellites
 through the open connector, with no fix and no pulses.
 
-Needs: server with `[gps]` (main after v0.19.0) and chrony.conf with the
-GPS refclock (os main after v0.17.1). On an older image, add the line to
-a copy of chrony.conf and run chronyd from it, as the remote unit's trial
-did. Antenna with a view of the sky; the receiver's own antenna feed
+Needs: web888-ng-os v0.18.0 or later (web888d v0.20.0, chrony.conf with
+the GPS refclock). Antenna with a view of the sky; the receiver's own antenna feed
 powers an active antenna.
 
 Don't read `/dev/ttyPS1` by hand while web888d runs: two readers split
@@ -274,8 +293,8 @@ the bytes between them. Look through the Clock tab, or with
 5. **The ADC clock.** `pps_periods_total` climbs once a second;
    `pps_last_period_clocks` is 122 880 000 ± ppm × 122.88; `clock_ppm`
    (and the log's "clock: ADC ... channels retuned") settles. Compare it
-   with the time-code stations' `adc_ppm` (the carriers). On the remote
-   unit the carriers gave +0.31 ppm; each board's crystal differs.
+   with the time-code stations' `adc_ppm` (the carriers). Each board's
+   crystal differs.
    `pps_rejected_total` should stay near 0 once locked.
 6. **The time-code stations against GPS.** With chrony on GPS, each
    station's `offset_ms` is its calibration error alone: check RBU,
